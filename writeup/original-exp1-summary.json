@@ -8,6 +8,12 @@
   "unchosen_subject_mean": 0.4346205962059621,
   "unchosen_subject_sd": 0.2509137048776973,
   "unchosen_cohens_d": -0.2605652960483198,
+  "rating_rt_filter": {
+    "ratings_total": 2976,
+    "ratings_removed": 139,
+    "choice_trials_total": 5904,
+    "choice_trials_without_covariate": 12
+  },
   "descriptive": [
     {
       "pair_type": "chosen",

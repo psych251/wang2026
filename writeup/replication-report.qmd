@@ -56,7 +56,8 @@ options(mc.cores = min(4L, parallel::detectCores()))
 experiment_id <- Sys.getenv("PSYCH251_PHASE1_ID", "wang2026-exp1-main")
 experiment_id_phase2 <- Sys.getenv("PSYCH251_PHASE2_ID", "wang2026-phase2")
 analysis_input_files <- unlist(lapply(c(experiment_id, experiment_id_phase2), function(id)
-  file.path("..", "data", "raw", id, c("participants.csv", "trials.csv", "errors.csv"))))
+  file.path("..", "data", "raw", id, c("participants.csv", "trials.csv", "errors.csv",
+                                       "identifiers.csv", "sessions-to-people.csv"))))
 ```
 
 ```{r}
@@ -103,6 +104,7 @@ original_d <- abs(original_summary$unchosen_cohens_d)
 | Claude Code (Opus 5.5) | Checking discrepancy among the original paper, code and data | Compared each difference and made decisions for the replication. |
 | Claude Code (Opus 5.5) | Running post hoc analyses and reanalysis of the original data | Check against ChatGPT (GPT-6.1 Sol) |
 | Claude Code (Opus 5.5) | Committing and pushing report and data updates to GitHub | Reviewed the list of committed files and checked the data for identifying information before pushing. |
+| Claude Code (Opus 5.5) | Running Phase 1 robustness check using the adversarial-protocol-review skill and assisting with corrections to the analysis code, tables, and figures | Checked flagged participants and reviewed the rendered report and corrections table. |
 
 I wrote all of the text in this report myself. AI tools were not used to write, rewrite or paraphrase it, and were not used to generate, alter, or impute any participant data. I take full responsibility for the content of this report, including any errors introduced by AI tools.
 
@@ -153,12 +155,45 @@ read_phase <- function(id) {
   participants <- participants |> left_join(attention, by = "participant_id") |>
     mutate(across(c(n_attention_checks, n_attention_correct, n_attention_nonresponses),
                   ~ coalesce(.x, 0L)))
+  # One person can start several sessions (reloads, restarts). Sessions are linked to people
+  # by Prolific ID, which stays in the gitignored identifiers.csv. From it we write
+  # sessions-to-people.csv, which holds only anonymous session ids and a person number
+  # (numbered by first session start), so the report renders the same without identifiers.
+  people_file <- file.path(dir, "sessions-to-people.csv")
+  if (file.exists(file.path(dir, "identifiers.csv"))) {
+    people_map <- read_export("identifiers.csv") |>
+      select(participant_id, prolific_pid) |>
+      filter(!is.na(prolific_pid), prolific_pid != "") |>
+      inner_join(select(participants, participant_id, started_at), by = "participant_id") |>
+      group_by(prolific_pid) |> mutate(first_start = min(started_at)) |> ungroup() |>
+      mutate(person = dense_rank(paste(first_start, prolific_pid))) |>
+      arrange(person, started_at) |>
+      transmute(participant_id, person = as.character(person))
+    old_map <- if (file.exists(people_file)) read_export("sessions-to-people.csv") else NULL
+    unchanged <- !is.null(old_map) &&
+      identical(old_map$participant_id, people_map$participant_id) &&
+      identical(old_map$person, people_map$person)
+    if (!unchanged) write_csv(people_map, people_file)
+  }
+  people_map <- if (file.exists(people_file)) read_export("sessions-to-people.csv") else
+    tibble(participant_id = character(), person = character())
+  # Sessions without a Prolific ID count as their own person.
+  participants <- participants |> left_join(people_map, by = "participant_id") |>
+    mutate(person = coalesce(person, paste0("session-", participant_id)))
   complete <- participants |> filter(completed)
   # Completed export flag replaces the original platform's nonempty unique_code.
   # As in the original, a missed repeated practice choice ends the session, so
   # completion carries the practice exclusion; answered repeats do not exclude.
+  # The preregistered rule excludes the PERSON, so a completed session is also excluded when
+  # the same person had another session ended by the practice rule (found in the Phase 1
+  # robustness check: 2 such people in the main sample).
   # No memory-accuracy cutoff is added.
-  keep <- complete |> filter(!as_bool(qa_run), !as_bool(preview_run))
+  practice_stopped_people <- participants |>
+    filter(termination_reason %in% "missed_repeated_practice_response") |>
+    pull(person) |> unique()
+  practice_repeats <- complete |> filter(person %in% practice_stopped_people)
+  keep <- complete |> filter(!as_bool(qa_run), !as_bool(preview_run),
+                             !person %in% practice_stopped_people)
   retained <- trials |> filter(participant_id %in% keep$participant_id)
   ratings <- retained |> filter(task == "preference_rating") |>
     mutate(rt = as.numeric(rt), rating = as.numeric(rating)) |>
@@ -182,7 +217,8 @@ read_phase <- function(id) {
   model_data <- choices |> filter(!is.na(p_ns), is.finite(z_score_norm_drate_by_outcome)) |>
     mutate(pid = factor(participant_id))
   list(participants = participants, trials = trials, errors = errors, attention = attention,
-    complete = complete, keep = keep, retained = retained, choices = choices,
+    complete = complete, keep = keep, practice_repeats = practice_repeats,
+    retained = retained, choices = choices,
     model_data = model_data,
     n_no_response = sum(vapply(split(choices$timed_out, choices$participant_id), all, logical(1))))
 }
@@ -447,6 +483,7 @@ n_no_response <- phase1$n_no_response
 ```{r}
 #| label: funnel
 #| eval: !expr have_data
+# Sessions and distinct people (linked by Prolific ID via sessions-to-people.csv).
 funnel_levels <- c("Started", "Completed", "Passed exclusion criteria")
 bind_rows(
   participants |> mutate(step = "Started"),
@@ -454,11 +491,9 @@ bind_rows(
   keep         |> mutate(step = "Passed exclusion criteria")
 ) |>
   mutate(step = factor(step, levels = funnel_levels)) |>
-  count(step, condition, .drop = FALSE) |>
-  pivot_wider(names_from = condition, values_from = n, values_fill = 0) |>
-  mutate(Total = rowSums(across(-step))) |>
-  rename(Step = step) |>
-  knitr::kable(caption = "Recorded sessions at each stage of Phase 1 data collection, grouped by the recorded condition.")
+  group_by(Step = step, .drop = FALSE) |>
+  summarise(Sessions = n(), People = n_distinct(person), .groups = "drop") |>
+  knitr::kable(caption = "Recorded sessions and distinct people at each stage of Phase 1 data collection.")
 ```
 
 ```{r}
@@ -466,8 +501,12 @@ bind_rows(
 #| eval: !expr have_data
 #| echo: false
 #| results: asis
-cat(sprintf("Of %d recorded sessions, %d completed the study and %d were retained after exclusions.",
-            nrow(participants), nrow(complete), nrow(keep)))
+cat(sprintf("Of %d recorded sessions (%d distinct people), %d completed the study and %d were retained after exclusions.",
+            nrow(participants), n_distinct(participants$person), nrow(complete), nrow(keep)))
+if (nrow(phase1$practice_repeats) > 0) {
+  cat(sprintf(" %d completed session(s) were excluded because the same person had an earlier session ended by the practice rule.",
+              nrow(phase1$practice_repeats)))
+}
 if (n_no_response > 0) {
   cat(sprintf(" %d retained session(s) contained no final-choice responses and contributed no observations to the choice models.",
               n_no_response))
@@ -497,17 +536,81 @@ if (nrow(demo) > 0) {
 }
 ```
 
-Of the 159 recorded sessions, 1 participant declined consent, 16 participants missed the repeated practice choice and were excluded according to the preregistered exclusion rule, and 25 participants did not complete the study. The remaining 117 participants completed the study and were retained for analysis. The median completion time was 11.6 minutes (range: 4.2–48.7 minutes).
+Of the 159 recorded sessions from 147 people, 1 ended because consent was declined, 16 ended because the repeated practice choice was missed, and 25 were incomplete. The remaining 117 sessions were completed, but 2 were from people who had previously taken part, leaving 115 participants retained for analysis. The median completion time was 11.8 minutes (range: 4.2–48.7 minutes).
 
 #### Deviations from the preregistered plan
 
-A total of 118 participants were marked as completed on Prolific, as planned. However, one participant did not provide complete data and was excluded, leaving a final sample of 117 participants. Additional post hoc analyses were conducted after inspecting the data and were not specified in the preregistration. The preregistration also noted that exploratory analyses might include descriptive memory summaries, one of which was not included in the final analyses.
+A total of 118 participants were marked as completed on Prolific, as planned. However, one participant did not provide complete data and was excluded. After data collection, matching Prolific IDs identified two additional participants whose earlier sessions had been ended by the practice exclusion rule. One had returned using a different browser. Their completed sessions were also excluded, leaving a final sample of 115 participants. Additional post hoc analyses were conducted after inspecting the data and were not specified in the preregistration. The preregistration also noted that exploratory analyses might include descriptive memory summaries, one of which was not included in the final analyses.
+
+#### Corrections from the Phase 1 robustness check
+
+A robustness check was conducted, and the table below lists the resulting corrections.
+
+| # | Finding | Before (N = 117) | After (N = 115) | Correction |
+|---|---|---|---|---|
+| 1 | Two retained participants had already taken part: an earlier session of theirs was ended by the practice rule (matched by Prolific ID; one used a different browser) | 117 analysed participants | 115 analysed participants | The practice exclusion rule is applied per person, not per session |
+| 2 | The sample counts treated sessions as participants | 159 participants | 159 sessions from 147 people; 117 completed; 115 retained | Sample table reports sessions and people separately |
+| 3 | Primary unchosen-item effect (follows from 1) | OR = 0.84, 95% HPDI [0.63, 1.10], P(OR < 1) = 0.89 | OR = 0.82, 95% HPDI [0.62, 1.09], P(OR < 1) = 0.92 | Refitted; conclusion unchanged |
+| 4 | Secondary chosen-item effect (follows from 1) | OR = 1.46, 95% HPDI [1.11, 1.93] | OR = 1.41, 95% HPDI [1.06, 1.90] | Refitted; conclusion unchanged |
+| 5 | Data preparation counts (follows from 1) | 333 / 2,808 ratings removed; 130 trials without covariate; 27 timeouts; 2,710 unchosen and 2,749 chosen trials | 327 / 2,760 ratings removed; 132 trials without covariate; 25 timeouts; 2,662 unchosen and 2,701 chosen trials | Recounted |
+| 6 | Post hoc reanalysis of the original data "under replication standards" dropped categories after slow practice responses, which the replication's rule never does | Unchosen OR = 0.66 [0.48, 0.89]; chosen OR = 2.24 [1.54, 3.14] | Unchosen OR = 0.71 [0.54, 0.95]; chosen OR = 2.07 [1.49, 2.93] | Excludes only the one original participant whose repeated practice choice was missed or slower than 5 s; rating difference re-standardised after exclusions |
+| 7 | Figure 2: the original panel counted missed choices as right-side choices | Missed choices included | Missed choices excluded | Same handling as the Phase 1 panel |
+| 8 | Phase 2 power at the Phase 1 estimate (follows from 3) | about 53% with 308 participants; about 600 needed for 80% | about 61% with 308 participants; about 480 needed for 80% | Recomputed |
+| 9 | Checks not previously reported | not shown | Added tables: data preparation vs original, completion time, replication–original difference, power of the success criterion, paper-vs-code specification sensitivity | Added (post hoc) |
+
+: Corrections and additions from the Phase 1 robustness check (adversarial protocol review, 2026-11-28). Exploratory and post hoc values that changed only in the second decimal are not listed. {#tbl-robustness-corrections}
 
 ## Results
 
 ### Data preparation
 
-Following the original analysis code, ratings with response times outside the 300-8000 ms range were excluded. This resulted in the removal of 333 out of 2,808 ratings (11.9%), all of which exceeded 8000 ms. Eight participants (across 12 participant-category combinations) had no valid ratings remaining for at least one category, resulting in 130 final-choice trials without the corresponding rating covariate, which were excluded from the analyses. An additional 27 final-choice trials were excluded due to timeouts. The final models included 2,710 unchosen and 2,749 chosen trials.
+Following the original analysis code, ratings with response times outside the 300-8000 ms range were excluded. This resulted in the removal of 327 out of 2,760 ratings (11.8%), all of which exceeded 8000 ms. Eight participants (across 12 participant-category combinations) had no valid ratings remaining for at least one category, resulting in 132 final-choice trials without the corresponding rating covariate, which were excluded from the analyses. An additional 25 final-choice trials were excluded due to timeouts. The final models included 2,662 unchosen and 2,701 chosen trials.
+
+```{r}
+#| label: data-prep-counts
+#| eval: !expr have_data
+#| echo: false
+# Added in the Phase 1 robustness check: data-preparation counts computed from the analysed
+# sample, next to the same counts for the original Experiment 1 data
+# (replication-management/prepare_original_summary.R).
+rep_ratings <- phase1$retained |> filter(task == "preference_rating") |> mutate(rt = as.numeric(rt))
+rep_choices <- phase1$choices
+no_cov <- !is.finite(rep_choices$z_score_norm_drate_by_outcome)
+orig_rt <- original_summary$rating_rt_filter
+tibble(
+  Count = c("Ratings removed by the 300-8000 ms filter",
+            "Final-choice trials without the rating covariate",
+            "  of which also timed out",
+            "Final-choice trials timed out (with covariate)",
+            "Final-choice trials in the models"),
+  `Phase 1` = c(sprintf("%d / %d (%.1f%%)", sum(!(rep_ratings$rt > 300 & rep_ratings$rt < 8000), na.rm = TRUE),
+                        nrow(rep_ratings), 100 * mean(!(rep_ratings$rt > 300 & rep_ratings$rt < 8000), na.rm = TRUE)),
+                sprintf("%d / %d (%.1f%%)", sum(no_cov), nrow(rep_choices), 100 * mean(no_cov)),
+                as.character(sum(no_cov & rep_choices$timed_out)),
+                as.character(sum(!no_cov & rep_choices$timed_out)),
+                as.character(nrow(phase1$model_data))),
+  Original = if (is.null(orig_rt)) rep("not available", 5) else
+    c(sprintf("%d / %d (%.1f%%)", orig_rt$ratings_removed, orig_rt$ratings_total,
+              100 * orig_rt$ratings_removed / orig_rt$ratings_total),
+      sprintf("%d / %d (%.1f%%)", orig_rt$choice_trials_without_covariate, orig_rt$choice_trials_total,
+              100 * orig_rt$choice_trials_without_covariate / orig_rt$choice_trials_total),
+      "not applicable", "30 (coded as right-side choices)",
+      as.character(original_summary$reproduced_model_trials))) |>
+  knitr::kable(caption = "Data preparation counts for the analysed Phase 1 sample and the original Experiment 1 data.")
+```
+
+```{r}
+#| label: completion-time
+#| eval: !expr have_data
+#| echo: false
+# Completion time of the analysed sample from server timestamps.
+minutes <- as.numeric(difftime(as.POSIXct(keep$ended_at, format = "%Y-%m-%dT%H:%M:%OS", tz = "UTC"),
+                               as.POSIXct(keep$started_at, format = "%Y-%m-%dT%H:%M:%OS", tz = "UTC"),
+                               units = "mins"))
+tibble(N = sum(is.finite(minutes)), `Median (min)` = median(minutes, na.rm = TRUE),
+       `Minimum (min)` = min(minutes, na.rm = TRUE), `Maximum (min)` = max(minutes, na.rm = TRUE)) |>
+  knitr::kable(digits = 1, caption = "Completion time of the analysed sample.")
+```
 
 ### Confirmatory analysis
 
@@ -589,8 +692,59 @@ if (nrow(phase1_estimates)) phase1_estimates |>
   knitr::kable(caption = "Replication checks for the primary unchosen-category estimate: predicted direction, HPDI below 1, and whether the HPDI includes the original OR.")
 ```
 
+```{r}
+#| label: comparison-difference
+#| eval: !expr have_data
+#| echo: false
+# Added in the Phase 1 robustness check (not preregistered). Treats each 95% HPDI as a
+# normal interval on the log-odds scale (SE = width / (2 x 1.96)) to test the
+# replication-minus-original difference, instead of treating the original as a point.
+hpdi_se <- function(lower, upper) (log(upper) - log(lower)) / (2 * qnorm(0.975))
+if (nrow(phase1_estimates)) {
+  original |> select(pair_type, or_o = odds_ratio, lo_o = lower, hi_o = upper) |>
+    inner_join(phase1_estimates |> select(pair_type, or_r = odds_ratio, lo_r = lower, hi_r = upper),
+               by = "pair_type") |>
+    mutate(se_o = hpdi_se(lo_o, hi_o), se_r = hpdi_se(lo_r, hi_r),
+           z = (log(or_r) - log(or_o)) / sqrt(se_o^2 + se_r^2),
+           p = 2 * pnorm(-abs(z))) |>
+    transmute(`Pair type` = pair_type,
+              `Original OR` = or_o, `Replication OR` = or_r,
+              `Ratio (replication / original)` = or_r / or_o,
+              `Original inside replication HPDI` = lo_r <= or_o & hi_r >= or_o,
+              `z (difference)` = z, `p (difference)` = p) |>
+    arrange(desc(`Pair type`)) |>
+    knitr::kable(digits = 3, caption = "Post hoc: replication versus original estimate for both pair types. The difference test uses a normal approximation to each 95% HPDI on the log-odds scale.")
+}
+```
 
-For the primary unchosen-item analysis, the effect was in the predicted direction (OR = 0.84, 95% HPDI [0.63, 1.10]), but the credible interval included 1, indicating that the evidence was inconclusive. The interval also included the original estimate (OR = 0.69), with P(OR < 1) = 0.89. For the secondary chosen-item analysis, the effect was in the predicted direction (OR = 1.46, 95% HPDI [1.11, 1.93]), with the credible interval excluding 1, supporting replication of the effect, although the estimate was smaller than the original (OR = 2.01).
+```{r}
+#| label: power-criterion
+#| eval: !expr have_data
+#| echo: false
+# Added in the Phase 1 robustness check (not preregistered). The preregistered power analysis
+# is the authors' one-sample t-test approximation. Here: power of the actual success
+# criterion (95% interval excludes 1) at the obtained precision, and the minimum detectable
+# effect (80% power, two-sided alpha = .05) at that precision.
+if (nrow(phase1_estimates)) {
+  pr <- phase1_estimates |> filter(pair_type == "unchosen")
+  se_r <- hpdi_se(pr$lower, pr$upper)
+  se_o <- with(filter(original, pair_type == "unchosen"), hpdi_se(lower, upper)) * sqrt(original_n / pr$N)
+  crit <- qnorm(0.975)
+  power_at <- function(or, se) pnorm(abs(log(or)) / se - crit) + pnorm(-abs(log(or)) / se - crit)
+  tibble(
+    `Precision used` = c("Phase 1 (obtained)", "Original, rescaled to Phase 1 N"),
+    `SE (log OR)` = c(se_r, se_o),
+    `Power if true OR = 0.69 (original)` = c(power_at(0.69, se_r), power_at(0.69, se_o)),
+    `Power if true OR = Phase 1 estimate` = c(power_at(pr$odds_ratio, se_r), power_at(pr$odds_ratio, se_o)),
+    `Minimum detectable OR (80% power)` = exp(-(crit + qnorm(0.8)) * c(se_r, se_o))) |>
+    knitr::kable(digits = 3, caption = sprintf("Post hoc: power of the replication criterion (95%% interval for the unchosen OR excludes 1) at N = %d, and the smallest OR below 1 detectable with 80%% power.", pr$N))
+}
+```
+
+
+For the primary unchosen-item analysis, the effect was in the predicted direction (OR = 0.82, 95% HPDI [0.62, 1.09]), but the credible interval included 1, indicating that the evidence was inconclusive. The interval also included the original estimate (OR = 0.69), with P(OR < 1) = 0.92. For the secondary chosen-item analysis, the effect was in the predicted direction (OR = 1.41, 95% HPDI [1.06, 1.90]), with the credible interval excluding 1, supporting replication of the effect. However, the interval also excluded the original estimate (OR = 2.01), suggesting a smaller effect.
+
+A post hoc calculation using the obtained precision estimated a 0.73 probability of meeting the replication success criterion if the true OR was 0.69. The smallest effect detectable with 80% power under this criterion was OR = 0.67.
 
 #### Primary analysis
 
@@ -617,13 +771,17 @@ comparison_plot(Original = original, Replication = phase1_estimates, pair = "cho
 ```{r}
 #| label: fig-choice-distribution
 #| eval: !expr have_data
-#| fig-cap: "Per-participant probability of choosing NS+ by pair type, plotted as in Wang et al. (2026), Fig. 2A. Original: Experiment 1 data from OSF xjhkf (N = 123), preprocessed with the same rating and preference-covariate filters as the original analysis code. Phase 1: preference-filtered model trials. Violins show the distribution across participants, boxplots show medians and interquartile ranges (whiskers 1.5 x IQR), and dots are individual participants. The dashed line is 0.5 chance."
+#| fig-cap: "Per-participant probability of choosing NS+ by pair type, plotted as in Wang et al. (2026), Fig. 2A. Original: Experiment 1 data from OSF xjhkf (N = 123), preprocessed with the same rating and preference-covariate filters as the original analysis code, with missed choices excluded as in Phase 1. Phase 1: preference-filtered model trials. Violins show the distribution across participants, boxplots show medians and interquartile ranges (whiskers 1.5 x IQR), and dots are individual participants. The dashed line is 0.5 chance."
 #| fig-width: 8
 #| fig-height: 4.5
-# Original per-participant proportions: generated from the OSF archive by
-# replication-management/prepare_original_fig2.R (row numbers only, no pids).
+# Original per-participant proportions from the original model trials
+# (replication-management/prepare_original_posthoc.R; row numbers only, no pids).
+# Missed choices are excluded in both panels; the original code had coded its 30 missed
+# trials as right-side choices (original-exp1-fig2.csv keeps that coding).
 fig2_data <- bind_rows(
-  read_csv("original-exp1-fig2.csv", show_col_types = FALSE) |>
+  read_csv("original-exp1-aligned-trials.csv", show_col_types = FALSE) |>
+    filter(!missed) |>
+    group_by(participant, pair_type) |> summarise(p_ns = mean(p_ns), .groups = "drop") |>
     transmute(Study = "Original: Exp1", pid = as.character(participant), pair_type, p_ns),
   phase1$model_data |> group_by(pid, pair_type) |>
     summarise(p_ns = mean(p_ns), .groups = "drop") |> mutate(Study = "Phase 1")) |>
@@ -646,9 +804,9 @@ ggplot(fig2_data, aes(x = `Pair type`, y = p_ns, colour = `Pair type`)) +
 
 Following the original authors’ exploratory analyses, I examined response times (RTs), memory performance, and their relationships with adaptive choice.
 
-Unchosen pairs were not credibly associated with slower responses (RT ratio = 1.03, 95% HPDI [0.98, 1.08]). RT did not credibly predict adaptive choice (OR = 0.97, 95% HPDI [0.89, 1.05]), and there was no credible interaction between RT and pair type (OR = 1.09, 95% HPDI [0.97, 1.22]). However, choices on unchosen pairs were less adaptive (OR = 0.77, 95% HPDI [0.69, 0.86]).
+Unchosen pairs were not credibly associated with slower responses (RT ratio = 1.03, 95% HPDI [0.98, 1.08]). RT did not credibly predict adaptive choice (OR = 0.97, 95% HPDI [0.90, 1.06]), and there was no credible interaction between RT and pair type (OR = 1.08, 95% HPDI [0.96, 1.21]). However, choices on unchosen pairs were less adaptive (OR = 0.78, 95% HPDI [0.69, 0.87]).
 
-For memory performance, item recognition accuracy was 0.86, associative memory accuracy was 0.78, and the corrected memory score was 0.65. The corrected memory score was not significantly correlated with adaptive choice for either chosen pairs (ρ = −0.02, p = .85) or unchosen pairs (ρ = 0.08, p = .40), and the difference between these correlations was not significant (p = .46).
+For memory performance, item recognition accuracy was 0.86, associative memory accuracy was 0.78, and the corrected memory score was 0.66. The corrected memory score was not significantly correlated with adaptive choice for either chosen pairs (ρ = −0.02, p = .81) or unchosen pairs (ρ = 0.09, p = .36), and the difference between these correlations was not significant (p = .42).
 
 ```{r}
 #| label: exploratory-rt
@@ -884,13 +1042,13 @@ show_exploratory_table(memory_correlation_difference(memory_choice),
 
 The following post hoc analyses were conducted after inspecting the data and were not preregistered. These analyses are exploratory and hypothesis-generating, and the results should be interpreted cautiously given the number of uncorrected statistical tests.
 
-Median instruction reading times ranged from 7 to 27 seconds per page, with 5-25 participants spending less than 3 seconds on each page. Total instruction reading time was not correlated with the unchosen-item effect (ρ = -0.01).
+Median instruction reading times ranged from 7 to 29 seconds per page, with 4-24 participants spending less than 3 seconds on each page. Total instruction reading time was not correlated with the unchosen-item effect (ρ = -0.01).
 
-For attention checks, 81 of 117 participants answered all questions correctly. Attention-check accuracy was not significantly correlated with the unchosen-item effect (ρ = 0.08, p = .41), but was positively correlated with the chosen-item effect (ρ = 0.24, p = .01). Most other engagement measures were not significantly related to the effects, except that longer written explanations were associated with a stronger unchosen-item effect (ρ = -0.21, p = .02).
+For attention checks, 80 of 115 participants answered all questions correctly. Attention-check accuracy was not significantly correlated with the unchosen-item effect (ρ = 0.07, p = .45), but was positively correlated with the chosen-item effect (ρ = 0.23, p = .013). Most other engagement measures were not significantly related to the effects, except that longer written explanations were associated with a stronger unchosen-item effect (ρ = -0.21, p = .021).
 
-The unchosen-item effect weakened over the course of the session (OR = 1.07 per 12 trials, 95% HPDI [1.00, 1.15], P(OR > 1) = 0.97), whereas the chosen-item effect remained relatively stable (OR = 1.01, 95% HPDI [0.94, 1.09]). Median response times also decreased from 1,606 ms in the first block of 12 trials to 1,111 ms in the last block.
+The unchosen-item effect tended to weaken over the course of the session (OR = 1.07 per 12 trials, 95% HPDI [0.99, 1.15], P(OR > 1) = 0.97), although the credible interval included 1. The chosen-item effect remained relatively stable (OR = 1.01, 95% HPDI [0.93, 1.09]). Median response times also decreased from 1,598 ms in the first block of 12 trials to 1,111 ms in the last block.
 
-Finally, reanalyzing the original data using the current analysis criteria showed that both effects remained: the unchosen-item effect (OR = 0.66, 95% HPDI [0.48, 0.89]) and the chosen-item effect (OR = 2.24, 95% HPDI [1.54, 3.14]). These findings suggest that differences in stimuli and data processing do not fully explain the weaker effect observed in the replication.
+Finally, reanalyzing the original data using the current analysis criteria showed that both effects remained: the unchosen-item effect (OR = 0.71, 95% HPDI [0.54, 0.95]) and the chosen-item effect (OR = 2.07, 95% HPDI [1.49, 2.93]). These findings suggest that differences in stimuli and data processing do not fully explain the weaker effect observed in the replication.
 
 ```{r}
 #| label: posthoc-engagement
@@ -1040,11 +1198,20 @@ cat("\n\n")
 # Post hoc: the original Experiment 1 data under the replication's standards, with
 # trial flags from replication-management/prepare_original_posthoc.R: missed final
 # choices excluded; cinnamon bun removed (shown, or a participant's deliberation item, in
-# which case that category's trials go); trials from categories whose deliberation pair
-# had a practice response missed or slower than 5 s removed.
+# which case that category's trials go); 5 s practice window applied as in the replication:
+# a participant is excluded if their repeated practice choice was missed or slower than 5 s
+# (terminated5), and no categories are dropped for slow practice responses. (Corrected in
+# the Phase 1 robustness check; the earlier version dropped the categories of any practice
+# response slower than 5 s, drop_practice5, which the replication never does.)
+# The rating difference is re-z-scored within participant after the cinnamon/termination
+# drops and before dropping missed choices, matching read_phase().
 original_aligned <- read_csv("original-exp1-aligned-trials.csv", show_col_types = FALSE) |>
-  filter(!missed, !drop_cinnamon, !drop_practice5) |>
-  mutate(pid = factor(participant), z_score_norm_drate_by_outcome = rating_difference)
+  filter(!drop_cinnamon, !terminated5) |>
+  group_by(participant) |>
+  mutate(z_score_norm_drate_by_outcome = abs(as.numeric(scale(L)) - as.numeric(scale(R)))) |>
+  ungroup() |>
+  filter(!missed, is.finite(z_score_norm_drate_by_outcome)) |>
+  mutate(pid = factor(participant))
 original_aligned_fits <- list(
   unchosen = fit_source_model(filter(original_aligned, pair_type == "unchosen"),
     p_ns ~ z_score_norm_drate_by_outcome + (1 | pid)),
@@ -1062,10 +1229,62 @@ bind_rows(
     Trials = map_int(pair_type, ~ nrow(filter(phase1$model_data, pair_type == .x))),
     OR = odds_ratio, `95% HPDI` = format_hpdi(lower, upper))) |>
   arrange(desc(Model), Data) |>
-  knitr::kable(digits = 3, caption = "Post hoc: original Experiment 1 reanalysed under the replication's standards (missed choices excluded; cinnamon bun removed; 5 s practice window), next to the published estimates and Phase 1. Unchosen and chosen models with the source formula, priors and sampler settings.") |> print()
+  knitr::kable(digits = 3, caption = "Post hoc: original Experiment 1 reanalysed under the replication's standards (missed choices excluded; cinnamon bun removed; 5 s practice window with one repeat, participants excluded if the repeat was missed), next to the published estimates and Phase 1. Unchosen and chosen models with the source formula, priors and sampler settings.") |> print()
 cat("\n\n")
 print(knitr::kable(diagnostics(original_aligned_fits), digits = 3, caption = "MCMC diagnostics for the post hoc original-data models."))
 cat("\n\n")
+```
+
+```{r}
+#| label: posthoc-specification-sensitivity
+#| dependson: analysis-functions
+#| eval: !expr have_data
+#| cache: true
+#| cache.extra: !expr list(hashes = tools::md5sum(c("original-exp1-aligned-trials.csv", analysis_input_files[file.exists(analysis_input_files)])), lme4 = as.character(packageVersion("lme4")))
+# Added in the Phase 1 robustness check (not preregistered). The analysis follows the
+# original CODE; the paper's prose describes a different covariate: raw ratings z-scored
+# within participant, averaged per category, signed NS+ minus NS-, with no rating-RT filter.
+# The original code also codes missed final choices as right-side choices. This table refits
+# the unchosen and chosen models under each specification for both datasets. For speed it
+# uses maximum likelihood (lme4::glmer, Wald 95% CI) with the same formula; the primary
+# specification row shows how closely glmer matches the Bayesian estimates.
+spec_fit <- function(data, covariate) {
+  map_dfr(c("unchosen", "chosen"), function(type) {
+    d <- data |> filter(pair_type == type) |> mutate(x = .data[[covariate]]) |> filter(is.finite(x))
+    fit <- lme4::glmer(p_ns ~ x + (1 | pid), data = d, family = binomial)
+    est <- lme4::fixef(fit)[["(Intercept)"]]
+    se <- sqrt(diag(as.matrix(vcov(fit))))[1]
+    tibble(Model = type, Trials = nrow(d), OR = exp(est),
+           `95% CI` = format_hpdi(exp(est - qnorm(0.975) * se), exp(est + qnorm(0.975) * se)))
+  })
+}
+# Phase 1: paper covariate from all ratings of the analysed sample.
+paper_cat <- phase1$retained |> filter(task == "preference_rating") |>
+  mutate(rating = as.numeric(rating)) |>
+  group_by(participant_id) |> mutate(z = as.numeric(scale(rating))) |>
+  group_by(participant_id, category) |> summarise(zc = mean(z, na.rm = TRUE), .groups = "drop")
+rep_spec <- phase1$choices |>
+  left_join(rename(paper_cat, zL = zc), by = c("participant_id", "left_category" = "category")) |>
+  left_join(rename(paper_cat, zR = zc), by = c("participant_id", "right_category" = "category")) |>
+  mutate(pid = factor(participant_id),
+         signed_paper = if_else(left_reward_status == "reward", zL - zR, zR - zL),
+         p_ns_missed_right = if_else(timed_out, as.integer(right_reward_status == "reward"), p_ns))
+orig_spec <- read_csv("original-exp1-aligned-trials.csv", show_col_types = FALSE) |>
+  mutate(pid = factor(participant))
+bind_rows(
+  spec_fit(filter(orig_spec), "rating_difference") |>
+    mutate(Data = "Original", Specification = "Source code (as published: absolute covariate, missed = right)"),
+  spec_fit(orig_spec, "signed_paper") |>
+    mutate(Data = "Original", Specification = "Paper prose (signed NS+ minus NS- covariate, no RT filter)"),
+  spec_fit(filter(rep_spec, !is.na(p_ns)), "z_score_norm_drate_by_outcome") |>
+    mutate(Data = "Phase 1", Specification = "Preregistered (source covariate, missed excluded)"),
+  spec_fit(filter(rep_spec, !is.na(p_ns)), "signed_paper") |>
+    mutate(Data = "Phase 1", Specification = "Paper prose (signed NS+ minus NS- covariate, no RT filter)"),
+  spec_fit(mutate(rep_spec, p_ns = p_ns_missed_right), "z_score_norm_drate_by_outcome") |>
+    mutate(Data = "Phase 1", Specification = "Source covariate, missed coded as right (original coding)")) |>
+  select(Model, Data, Specification, Trials, OR, `95% CI`) |>
+  arrange(desc(Model), Data) |>
+  knitr::kable(digits = 3, caption = "Post hoc specification sensitivity: unchosen and chosen model intercepts under the original code's specification, the paper's described covariate, and the original's coding of missed choices. Maximum-likelihood fits (lme4::glmer) with Wald 95% CIs.")
 ```
 
 ```{r}
@@ -1083,7 +1302,7 @@ if (nrow(errors) > 0) {
 
 ### Summary of replication attempt
 
-This study attempted to replicate the unchosen-item effect reported in Experiment 1 of the original study, with 117 participants compared to 123 in the original. The primary effect was in the predicted direction (OR = 0.84, 95% HPDI [0.63, 1.10]) but was smaller in magnitude than the original estimate (OR = 0.69). The credible interval included both 1 and the original estimate, indicating that the evidence for replication was inconclusive.. Therefore, the primary effect was not successfully replicated, although the results remain compatible with the original effect. The secondary chosen-item effect was replicated (OR = 1.46, 95% HPDI [1.11, 1.93]), although its magnitude was smaller than the original estimate (OR = 2.01).
+This study attempted to replicate the unchosen-item effect reported in Experiment 1 of the original study, with 115 participants compared to 123 in the original. The primary effect was in the predicted direction (OR = 0.82, 95% HPDI [0.62, 1.09]) but was smaller in magnitude than the original estimate (OR = 0.69). The credible interval included both 1 and the original estimate, indicating that the evidence for replication was inconclusive.. Therefore, the primary effect was not successfully replicated, although the results remain compatible with the original effect. The secondary chosen-item effect was replicated (OR = 1.41, 95% HPDI [1.06, 1.90]), although its magnitude was smaller than the original estimate (OR = 2.01).
 
 ### Commentary
 
@@ -1111,7 +1330,7 @@ Rows marked Proposed describe changes that have not yet been finalized for Phase
 
 | \# | Category | Phase 1 | Phase 2 | Why |
 |---------------|---------------|---------------|---------------|---------------|
-| 1 | Sample | 117 analysed participants; 118 planned | Proposed: Recruit a larger sample if budget allows; final N TBD | Increase power and obtain a more precise estimate, especially if the true effect is smaller than originally estimated. |
+| 1 | Sample | 115 analysed participants; 118 planned | Proposed: Recruit a larger sample if budget allows; final N TBD | Increase power and obtain a more precise estimate, especially if the true effect is smaller than originally estimated. |
 | 2 | Sample | No specified Prolific approval-rate filter | Proposed: Require a Prolific approval rate of at least 95% | Better match the original study's MTurk recruitment criteria. |
 | 3 | Instructions | Shortened, rewritten instructions that omitted some of the original framing | Use the original instructions with minor formatting changes and typo corrections | Restore the original framing and reduce differences in task understanding. |
 | 4 | Instructions | Deliberation instructions spread across practice rounds | Present all deliberation instructions before the first practice round | Better match the original procedure. |
@@ -1129,7 +1348,7 @@ Everything not listed above is identical to Phase 1.
 
 The final sample size for Phase 2 will depend on the available budget. Three approaches are being considered. The first is to target 95% power to detect the original effect using the same power analysis method as the Phase 1 preregistration, which would require 194 participants. The second is to recruit 2.5 times the original sample size (N = 308), which would provide approximately 99% power to detect the original effect. The third is a sequential design with preregistered interim analyses and stopping rules, allowing data collection in batches up to a maximum sample size determined by the budget.
 
-A larger sample is expected to provide a more precise estimate than Phase 1, with the interval width decreasing to approximately 78% of the Phase 1 width at N = 194 and 62% at N = 308. However, if the true effect is closer to the smaller Phase 1 estimate (OR = 0.84), even 308 participants would provide only about 53% power, and approximately 600 participants would be needed to detect it reliably. The sequential approach may offer more flexibility under budget constraints. The final sample size and, if applicable, stopping rules will be decided and preregistered before data collection.
+A larger sample is expected to provide a more precise estimate than Phase 1, with the interval width decreasing to approximately 77% of the Phase 1 width at N = 194 and 61% at N = 308. However, if the true effect is closer to the smaller Phase 1 estimate (OR = 0.82), even 308 participants would provide only about 61% power, and approximately 480 participants would be needed to detect it reliably. The sequential approach may offer more flexibility under budget constraints. The final sample size and, if applicable, stopping rules will be decided and preregistered before data collection.
 
 ```{r}
 #| label: phase2-power
