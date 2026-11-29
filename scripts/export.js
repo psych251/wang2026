@@ -19,6 +19,9 @@
  *   identifiers.csv    participant_id -> Prolific ids and raw URL parameters. GITIGNORED.
  *                      Prolific ids are persistent identifiers; keep this file private and
  *                      use it only to approve/pay participants or reconcile duplicates.
+ *   bonuses.csv        Phase 2 only, written when any participant has a bonus. GITIGNORED.
+ *                      One "PROLIFIC_PID,amount" line per participant with a bonus above 0, no
+ *                      header: paste it as is into Prolific's Bulk bonus payment.
  */
 const fs = require("fs");
 const path = require("path");
@@ -74,6 +77,40 @@ function writeCsv(file, rows, firstColumns) {
   for (const r of rows) lines.push(cols.map((c) => csvCell(r[c])).join(","));
   fs.writeFileSync(file, lines.join("\n") + "\n");
   console.log(`  ${path.relative(process.cwd(), file)}: ${rows.length} rows`);
+}
+
+// Phase 2 bonus list for Prolific's Bulk bonus payment. The amount is the bonus_usd the
+// participant saw on the debrief screen (participant document; the debrief trial row if the
+// document lacks it). QA/preview runs, missing Prolific ids and $0 bonuses are left out.
+function bonusRows(participants, identifiers, trials) {
+  const pid = new Map(identifiers.map((r) => [r.participant_id, r.prolific_pid]));
+  const fromDebrief = new Map(trials.filter((t) => t.task === "debrief" && t.bonus_usd != null)
+    .map((t) => [t.participant_id, t.bonus_usd]));
+  const rows = [], skipped = { no_bonus_recorded: 0, no_prolific_id: 0, zero: 0, test_run: 0 };
+  for (const p of participants) {
+    const amount = Number(p.bonus_usd ?? fromDebrief.get(p.participant_id));
+    if (p.bonus_usd == null && !fromDebrief.has(p.participant_id)) { skipped.no_bonus_recorded++; continue; }
+    if (p.qa_run === true || p.preview_run === true) { skipped.test_run++; continue; }
+    if (!pid.get(p.participant_id)) { skipped.no_prolific_id++; continue; }
+    if (!(amount > 0)) { skipped.zero++; continue; }
+    rows.push({ prolific_pid: pid.get(p.participant_id), amount: amount.toFixed(2), completed: p.completed === true });
+  }
+  return { rows, skipped };
+}
+
+function writeBonuses(dir, participants, identifiers, trials) {
+  const { rows, skipped } = bonusRows(participants, identifiers, trials);
+  if (rows.length === 0 && skipped.zero === 0) return; // no bonuses in this experiment (Phase 1)
+  const file = path.join(dir, "bonuses.csv");
+  fs.writeFileSync(file, rows.map((r) => `${r.prolific_pid},${r.amount}`).join("\n") + (rows.length ? "\n" : ""));
+  const total = rows.reduce((s, r) => s + Number(r.amount), 0);
+  console.log(`  ${path.relative(process.cwd(), file)}: ${rows.length} bonuses, total $${total.toFixed(2)} before Prolific's fee (gitignored)`);
+  console.log(`    left out: ${skipped.zero} with $0, ${skipped.no_prolific_id} without a Prolific id, ` +
+    `${skipped.test_run} QA/preview runs, ${skipped.no_bonus_recorded} who never reached the debrief`);
+  const unfinished = rows.filter((r) => !r.completed).length;
+  if (unfinished) console.log(`    note: ${unfinished} of these saw their bonus but the session was not marked complete; check them on Prolific first`);
+  const dup = rows.length - new Set(rows.map((r) => r.prolific_pid)).size;
+  if (dup) console.warn(`    warning: ${dup} Prolific id(s) appear more than once (several runs); keep one line each before pasting`);
 }
 
 (async () => {
@@ -138,6 +175,7 @@ function writeCsv(file, rows, firstColumns) {
   console.log(`  ${path.relative(process.cwd(), path.join(outDir, "export.json"))}`);
   writeCsv(path.join(outDir, "identifiers.csv"), identifiers, ["participant_id", "prolific_pid", "prolific_study_id", "prolific_session_id"]);
   console.log("  identifiers.csv is gitignored: it links participant ids to Prolific ids. Keep it private.");
+  writeBonuses(outDir, participants, identifiers, trials);
   const done = participants.filter((p) => p.completed).length;
   console.log(`${participants.length} participants (${done} completed), ${trials.length} trials, ${errors.length} error reports.`);
   process.exit(0);

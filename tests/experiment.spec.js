@@ -40,15 +40,46 @@ test("complete experiment saves every required measure and exercises timeout and
   const trials = await page.evaluate(() => window.__jsPsych.data.get().values());
   await info.attach("qa-trials", { body: JSON.stringify(trials, null, 2), contentType: "application/json" });
   const select = task => trials.filter(t => t.task === task);
-  expect(select("instructions").map(t => t.phase)).toEqual([
-    "welcome", "ratings", "deliberation", "practice2", "decision_round", "outcomes", "final_choices", "memory",
+  // Phase 2: original instruction text, paginated; one wrong rating answer and one wrong
+  // attention-practice key exercise the re-read/retry paths.
+  const phases = select("instructions").map(t => t.phase);
+  expect([...new Set(phases)]).toEqual([
+    "welcome", "ratings", "ratings_review", "deliberation",
+    "outcomes", "final_choices", "memory",
   ]);
-  expect(select("instructions").every(t => t.instruction_presentation === "reviewed_text" && t.response === 0)).toBe(true);
+  expect(phases.filter(p => p === "welcome")).toHaveLength(1);
+  expect(phases.filter(p => p === "ratings_review")).toHaveLength(1);
+  expect(phases.filter(p => p === "deliberation")).toHaveLength(3);
+  expect(phases.filter(p => p === "final_choices")).toHaveLength(2);
+  // Title slides advance on their own (no key press), as in the original code.
+  expect(select("title_slide").map(t => t.phase)).toEqual([
+    "enter_ratings", "enter_deliberation", "practice1", "practice2", "decision_round", "enter_outcomes",
+    "enter_final_choices", "final_start", "enter_memory",
+  ]);
+  expect(select("title_slide").every(t => t.response === null)).toBe(true);
+  expect(select("instructions").every(t => t.response === " " && t.reading_ms >= t.rt)).toBe(true);
+  expect(select("instructions_delay")).toHaveLength(select("instructions").length);
   const outcomeInstructions = select("instructions").find(t => t.phase === "outcomes");
-  expect(outcomeInstructions.stimulus).toContain("Decision Round of the Deliberation Phase");
+  expect(outcomeInstructions.stimulus).toContain("judged your choices from the decision round");
   expect(outcomeInstructions.stimulus).toContain("Board of Evaluation");
-  expect(select("instructions").find(t => t.phase === "memory").stimulus).toContain("bonus memory test");
-  expect(trials.every(t => t.instructions_version === "exp1-concise-reviewed-v3")).toBe(true);
+  expect(select("consent")[0].stimulus).toMatch(/bonus of up to\s+\$0\.48/);
+  expect(select("instructions").find(t => t.phase === "final_choices" && t.page === 1).stimulus).toContain("$0.01");
+  expect(select("instructions").find(t => t.phase === "memory").stimulus).toContain("Let's now do a short memory test.");
+  expect(select("instructions").find(t => t.phase === "memory").stimulus).not.toContain("bonus");
+  expect(trials.every(t => t.instructions_version === "original-svg-text-paginated-v1")).toBe(true);
+  // One question per phase. A wrong rating answer brings back the rating page (with the note on the
+  // page itself, no extra page) and the question once more.
+  const comp = select("comprehension");
+  expect(comp.map(t => [t.phase, t.attempt, t.correct])).toEqual([["ratings", 1, false], ["ratings", 2, true], ["deliberation", 1, true]]);
+  const review = select("instructions").filter(t => t.phase === "ratings_review");
+  expect(review).toHaveLength(1);
+  expect(review[0].stimulus).toContain("That answer was not correct");
+  expect(select("instructions").find(t => t.phase === "ratings").stimulus).toContain("how much you personally like each picture");
+  expect(select("comprehension_answer")).toHaveLength(0);
+  // Attention practice: one letter, wrong once (J), timed reminder, one retry, no spacebar screens.
+  expect(select("attention_practice").map(t => [t.attempt, t.correct])).toEqual([[1, false], [2, true]]);
+  expect(select("attention_practice_feedback").map(t => t.phase)).toEqual(["reminder", "correct"]);
+  expect(trials.every(t => Number.isFinite(t.tab_hidden_count) && Number.isFinite(t.tab_hidden_ms))).toBe(true);
   expect(trials[0].task).toBe("consent");
   expect(trials.at(-1).task).toBe("debrief");
   expect(select("preference_rating")).toHaveLength(24);
@@ -75,8 +106,38 @@ test("complete experiment saves every required measure and exercises timeout and
   }
   expect(select("item_memory")).toHaveLength(8);
   expect(select("item_memory").filter(t => t.false_alarm)).toHaveLength(1);
-  expect(select("associative_memory")).toHaveLength(4);
-  expect(select("associative_memory").filter(t => !t.correct)).toHaveLength(1);
+  expect(select("item_memory").filter(t => t.is_old).map(t => t.cue_role).sort()).toEqual(["chosen", "chosen", "unchosen", "unchosen"]);
+  // Every "yes" gets the follow-ups: 4 scored (old pictures) + 1 unscored (the false alarm).
+  for (const task of ["choice_memory", "outcome_memory", "associative_memory"]) {
+    expect(select(task)).toHaveLength(5);
+    expect(select(task).filter(t => t.scored)).toHaveLength(4);
+    expect(select(task).filter(t => !t.scored).every(t => t.correct === null && t.is_old !== true)).toBe(true);
+  }
+  expect(select("associative_memory").filter(t => t.scored && !t.correct)).toHaveLength(1);
+  expect(select("choice_memory").filter(t => t.scored).every(t => t.correct)).toBe(true);
+  expect(select("outcome_memory").filter(t => t.scored).every(t => t.correct)).toBe(true);
+  // A false alarm's pairing options are pictures shown nowhere else in the session.
+  const falseAlarmOptions = select("associative_memory").find(t => !t.scored).option_images;
+  const shownElsewhere = new Set(trials.filter(t => !["associative_memory", "choice_memory", "outcome_memory"].includes(t.task) || t.scored)
+    .flatMap(t => [t.image, t.left_image, t.right_image, t.chosen_image, t.unchosen_image, ...(t.option_images || [])]).filter(Boolean));
+  expect(falseAlarmOptions.some(img => shownElsewhere.has(img))).toBe(false);
+  // After any "yes": pairing, then which was chosen (cue next to the picked partner), then reward.
+  const memoryOrder = trials.filter(t => ["item_memory", "choice_memory", "outcome_memory", "associative_memory"].includes(t.task));
+  memoryOrder.forEach((t, k) => {
+    if (t.task === "associative_memory") expect(memoryOrder.slice(k - 1, k + 3).map(r => r.task)).toEqual(["item_memory", "associative_memory", "choice_memory", "outcome_memory"]);
+  });
+  // Choice memory is asked about the cue alone; outcome wording follows the choice answer.
+  // The choice screen shows the cue and the picture the participant paired it with, nothing else.
+  const pairing = select("associative_memory");
+  select("choice_memory").forEach((t, k) => {
+    expect([t.left_image, t.right_image].sort()).toEqual([t.cue_image, pairing[k].paired_image].sort());
+    if (t.scored) expect(t.picked_cue).toBe(t.cue_role === "chosen");
+  });
+  // The wrong pairing answer still leads to the choice and reward questions, with the picked picture.
+  const wrongPair = pairing.findIndex(t => t.scored && !t.correct);
+  expect(select("choice_memory")[wrongPair].pair_shown_is_true_pair).toBe(false);
+  const valuable = select("final_choice").filter(t => t.adaptive_choice === true).length;
+  expect(trials.at(-1)).toMatchObject({ bonus_valuable_picks: valuable, bonus_usd: valuable / 100 });
   expect(select("attention_check").some(t => !t.correct)).toBe(true);
   expect(select("attention_check")[0]).toMatchObject({ response: null, correct: false });
   expect(select("reward_judgment")).toHaveLength(0);
@@ -89,6 +150,9 @@ test("complete experiment saves every required measure and exercises timeout and
     expect(participant.completed).toBe(true);
     expect(participant.design).toBe("within-subjects");
     expect(participant.prolific_pid).toBe("QA-robot");
+    expect(participant.bonus_valuable_picks).toBe(valuable);
+    expect(participant.tab_summary.tab_hidden_count).toBe(0);
+    expect(participant.comprehension.ratings.attempt1_correct).toBe(false);
     const saved = await readTrials(docId);
     expect(saved.length).toBe(trials.length);
     expect(saved.filter(t => t.task === "final_choice")).toHaveLength(48);
@@ -134,6 +198,14 @@ test("missing a practice choice and its repeat ends the session and marks it inc
   await page.goto(query());
   await page.getByRole("button", { name: "I agree to participate" }).click();
   while (!(await page.locator('[data-screen="deliberation"]').isVisible())) {
+    const task = await page.evaluate(() => window.__jsPsych.getCurrentTrial()?.data?.task);
+    if (task === "instructions") { await page.keyboard.press(" "); await page.waitForTimeout(30); continue; }
+    if (task === "comprehension") {
+      const answer = await page.evaluate(() => window.__jsPsych.getCurrentTrial().data.correct_answer);
+      await page.locator(".comprehension-option", { hasText: answer }).first().click();
+      await page.waitForTimeout(30);
+      continue;
+    }
     if (await page.locator('input[type="range"]').isVisible()) {
       await page.locator('input[type="range"]').focus();
       await page.keyboard.press("ArrowRight");
@@ -172,7 +244,8 @@ test("production settings retain original response windows and outcome delay", a
   await page.goto("/?preview=1");
   await page.getByRole("button", { name: "I agree to participate" }).click();
   await page.waitForFunction(() => window.__jsPsych && window.__design);
-  expect(await page.evaluate(() => EXPERIMENT.id)).toBe("wang2026-exp1-main");
+  expect(await page.evaluate(() => EXPERIMENT.id)).toBe("wang2026-phase2");
+  expect(await page.evaluate(() => EXPERIMENT.bonus_per_valuable_pick)).toBe(0.01);
   const data = await page.evaluate(() => {
     const timeline = window.__jsPsych.getTimeline();
     const flattened = [];
@@ -181,14 +254,22 @@ test("production settings retain original response windows and outcome delay", a
     return flattened.filter(t => ["deliberation", "repeat_deliberation", "final_deliberation", "final_choice", "attention_check", "outcome_learning"].includes(t.data && t.data.task))
       .map(t => ({ task: t.data.task, duration: t.trial_duration }));
   });
-  expect(data.filter(t => t.task === "deliberation").every(t => t.duration === 5000)).toBe(true);
+  expect(data.filter(t => t.task === "deliberation").every(t => t.duration === 7000)).toBe(true);
   expect(data.filter(t => t.task === "repeat_deliberation")).toHaveLength(8);
-  expect(data.filter(t => t.task === "repeat_deliberation").every(t => t.duration === 5000)).toBe(true);
+  expect(data.filter(t => t.task === "repeat_deliberation").every(t => t.duration === 7000)).toBe(true);
   expect(data.filter(t => t.task === "final_deliberation").every(t => t.duration === null)).toBe(true);
   expect(data.filter(t => t.task === "final_choice").every(t => t.duration === 7000)).toBe(true);
   expect(data.filter(t => t.task === "attention_check")).toHaveLength(48);
   expect(data.filter(t => t.task === "attention_check").every(t => t.duration === 15000)).toBe(true);
   expect(data.filter(t => t.task === "outcome_learning").every(t => t.duration === 3000)).toBe(true);
+  // Instruction pages: spacebar is enabled only after a 2 s delay.
+  const delays = await page.evaluate(() => {
+    const out = [];
+    (function walk(nodes) { for (const n of nodes) { if (n.timeline) walk(n.timeline); else if (n.data && n.data.task === "instructions_delay") out.push(n.trial_duration); } })(window.__jsPsych.getTimeline());
+    return out;
+  });
+  expect(delays.length).toBe(12); // 9 instruction pages + 3 re-read pages (ratings 1, deliberation 2)
+  expect(delays.every(d => d === 2000)).toBe(true);
 });
 
 test("a second run is assigned a distinct participant record", async ({ page }) => {

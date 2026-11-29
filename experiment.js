@@ -1,6 +1,7 @@
-/* Experiment 1 replication: Wang, Li & Bakkour (2026).
+/* Experiment 1 replication: Wang, Li & Bakkour (2026). Phase 2 (rescue) version.
  * IVs: within-person chosen vs unchosen category pairs; paired chosen-item reward.
- * DVs: preference ratings, choice/RT, old/new recognition, associative memory.
+ * DVs: preference ratings, choice/RT, old/new recognition, associative, choice and outcome
+ * memory; comprehension checks, attention practice, tab visibility; bonus earned.
  * Trials: 24 ratings; 12 deliberations; 4 outcomes; 48 choices; 8 item-memory trials.
  * Seeded randomization of images, pairings, sides, order, and two rewarded chosen anchors.
  * Stop rule: a missed practice decision is repeated once; missing the repeat ends the session.
@@ -14,7 +15,13 @@ window.TEMPLATE_VERSION = "0.1.0";
 const EXPERIMENT = {
   // Firestore path: experiments/<id>/participants/... Change it when you start a new study
   // so pilot data and real data never mix (e.g. "smith2016-pilot-a", "smith2016-final").
-  id: "wang2026-exp1-main",
+  // Phase 2 (rescue). Must match experiment_id_phase2 in writeup/replication-report.qmd.
+  // Use e.g. "wang2026-phase2-pilot" for a pilot so pilot and main data never mix.
+  // Phase 1 data were collected under "wang2026-exp1-main".
+  id: "wang2026-phase2",
+
+  // Phase 2 bonus (USD) per valuable final-decision pick; 48 picks, so at most $0.48.
+  bonus_per_valuable_pick: 0.01,
 
   // Trials per Firestore write. 1 = save every trial the moment it finishes (dropouts leave
   // partial data). The free tier allows 20,000 writes/day: with 200 participants x 100 trials
@@ -27,7 +34,8 @@ const EXPERIMENT = {
 
   // Prolific: if set, participants are redirected to Prolific when they finish.
   // Leave empty for local testing or non-Prolific samples.
-  prolific_completion_code: "CB0RQRKS",
+  // Phase 1 code was "CB0RQRKS". Paste the Phase 2 study's own code here before launching.
+  prolific_completion_code: "",
 
   // Contact shown in consent and debrief.
   contact_email: "yifangsl@stanford.edu",
@@ -53,12 +61,41 @@ const USE_EMULATOR = URL_PARAMS.get("emulator") === "1";
 // `?chunk_size=N` overrides the setting above; used by the test suite to exercise chunked writes.
 const IS_EMULATOR = USE_EMULATOR;
 const IS_LOCAL_QA = URL_PARAMS.get("qa") === "1" && ["localhost", "127.0.0.1"].includes(location.hostname);
-const OFFLINE_PREVIEW = URL_PARAMS.get("preview") === "1" || (IS_LOCAL_QA && !IS_EMULATOR);
+// `?short=1` is a shortened walkthrough for checking the paradigm (a few trials per phase).
+// It always runs as an offline preview so shortened runs never reach the live database.
+const SHORT_RUN = URL_PARAMS.get("short") === "1";
+const OFFLINE_PREVIEW = URL_PARAMS.get("preview") === "1" || SHORT_RUN || (IS_LOCAL_QA && !IS_EMULATOR);
 const RUN_EXPERIMENT_ID = IS_LOCAL_QA || OFFLINE_PREVIEW ? "wang2026-exp1-qa" : EXPERIMENT.id;
 const CHUNK_SIZE = Number(URL_PARAMS.get("chunk_size")) || EXPERIMENT.chunk_size;
 // Test-only: `?cc=CODE` sets a Prolific completion code during emulator runs, so the test
 // suite can check the screen a participant sees once you have set yours. Ignored in live runs.
 if (USE_EMULATOR && URL_PARAMS.get("cc")) EXPERIMENT.prolific_completion_code = URL_PARAMS.get("cc");
+
+// Tab-visibility logging (Phase 2): counts how often and how long the page was hidden
+// (switching tabs, minimizing the window). Brief blur without hiding is not counted.
+const TAB_TRACKER = (() => {
+  let hiddenCount = 0, hiddenMs = 0, hiddenSince = null;
+  const events = [];
+  document.addEventListener("visibilitychange", () => {
+    const now = performance.now();
+    if (document.visibilityState === "hidden") {
+      hiddenSince = now;
+      hiddenCount++;
+    } else if (hiddenSince !== null) {
+      const ms = Math.round(now - hiddenSince);
+      hiddenMs += ms;
+      const trial = window.__jsPsych && window.__jsPsych.getCurrentTrial();
+      if (events.length < 200) events.push({ hidden_ms: ms, at_ms: Math.round(hiddenSince), task: trial && trial.data ? trial.data.task || null : null });
+      hiddenSince = null;
+    }
+  });
+  const openMs = () => hiddenSince === null ? 0 : Math.round(performance.now() - hiddenSince);
+  return {
+    snapshot: () => ({ tab_hidden_count: hiddenCount, tab_hidden_ms: hiddenMs + openMs() }),
+    summary: () => ({ tab_hidden_count: hiddenCount, tab_hidden_ms: hiddenMs + openMs(), events: events.slice() }),
+  };
+})();
+window.WangTabs = TAB_TRACKER;
 
 // ---------------------------------------------------------------------------
 // Boot: connect the saver first so even a crash in the first trial gets logged.
@@ -96,7 +133,8 @@ if (USE_EMULATOR && URL_PARAMS.get("cc")) EXPERIMENT.prolific_completion_code = 
   const jsPsych = initJsPsych({
     show_progress_bar: true,
     auto_update_progress_bar: true,
-    on_data_update: (trial) => saver.onTrial(trial),
+    // Phase 2: every saved trial row carries the cumulative tab-visibility counts so far.
+    on_data_update: (trial) => saver.onTrial(Object.assign(trial, TAB_TRACKER.snapshot())),
     on_finish: async () => {
       const el = jsPsych.getDisplayElement();
       el.innerHTML = '<div id="finish-message"><p class="thanks">Saving your responses…</p></div>';
@@ -152,11 +190,14 @@ if (USE_EMULATOR && URL_PARAMS.get("cc")) EXPERIMENT.prolific_completion_code = 
         <p>By answering the following questions, you are participating in a study being performed by
         cognitive scientists in the Stanford Department of Psychology. If you have questions about
         this research, please contact us at <a href="mailto:${EXPERIMENT.contact_email}">${EXPERIMENT.contact_email}</a>.
+        In addition to the base payment, you can earn a performance bonus of up to
+        $${(EXPERIMENT.bonus_per_valuable_pick * 48).toFixed(2)}, depending on your choices during the task.
         You must be at least 18 years old to participate. Your participation in this research is
         voluntary. You may decline to answer any or all of the following questions. You may decline
         further participation, at any time, without adverse consequences. Your anonymity is assured;
         the researchers who have requested your participation will not receive any personal
-        information about you.</p>
+        information about you. We also record whether this page stays open and in view during the
+        study; nothing else about your device is recorded.</p>
       </div>`,
     choices: ["I agree to participate", "I do not agree"],
     data: { task: "consent" },

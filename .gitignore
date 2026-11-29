@@ -51,6 +51,8 @@ original_paper/
 # part of the record and belongs in the repository, like the CSVs. Check it for anything
 # identifying before committing, exactly as you would the free-text columns.
 identifiers.csv
+# Phase 2 bonus list (Prolific ids and amounts), written by the export for Prolific bulk bonus payment.
+bonuses.csv
 
 # OS / editor
 .DS_Store

@@ -44,10 +44,37 @@ test("random designs preserve phase separation, exact reward balance, and counte
     const memory = D.memoryTrials(d, manifest);
     assert.equal(memory.length, 8);
     assert.equal(memory.filter(t => t.is_old).length, 4);
-    for (const t of memory.filter(t => t.is_old)) {
+    // Phase 2 cues: two chosen and two unchosen, each role with one rewarded and one unrewarded pair.
+    const oldCues = memory.filter(t => t.is_old);
+    for (const role of ["chosen", "unchosen"]) {
+      const cues = oldCues.filter(t => t.cue_role === role);
+      assert.equal(cues.length, 2);
+      assert.deepEqual(cues.map(t => t.chosen_reward).sort(), [0, 1]);
+    }
+    for (const t of oldCues) {
+      const pair = d.pairs.find(p => p.id === t.pair_id);
+      const cue = t.cue_role === "chosen" ? pair.chosen : pair.unchosen;
+      const partner = t.cue_role === "chosen" ? pair.unchosen : pair.chosen;
+      assert.equal(t.image, cue.anchor);
+      assert.equal(t.partner_image, partner.anchor);
+      assert.equal(t.chosen_image, pair.chosen.anchor);
       assert.equal(t.options.length, 4);
       assert.equal(t.options[t.correct_option - 1].role, "target");
+      assert.equal(t.options[t.correct_option - 1].image, partner.anchor);
       assert.equal(new Set(t.options.map(o => o.image)).size, 4);
+    }
+    for (const t of memory.filter(t => !t.is_old)) {
+      assert.equal(t.category, oldCues.find(o => o.pair_id === t.pair_id).category);
+    }
+    assert.equal(new Set(memory.flatMap(t => [t.image, ...t.options.map(o => o.image)]).filter(Boolean)).size,
+      memory.length * 5, "a memory image is reused");
+    // Unscored options after a false alarm: never shown in ratings, deliberation or final choices.
+    for (const t of memory.filter(t => !t.is_old)) {
+      assert.equal(t.options.length, 4);
+      assert.equal(t.correct_option, null);
+      for (const o of t.options) {
+        assert.ok(!d.ratings.some(r => r.image === o.image) && !exposure.has(o.image) && !d.categories.some(c => c.anchor === o.image));
+      }
     }
     for (const t of memory.filter(t => !t.is_old)) {
       assert.ok(!d.ratings.some(r => r.image === t.image));

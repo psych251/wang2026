@@ -105,6 +105,8 @@ original_d <- abs(original_summary$unchosen_cohens_d)
 | Claude Code (Opus 5.5) | Running post hoc analyses and reanalysis of the original data | Check against ChatGPT (GPT-6.1 Sol) |
 | Claude Code (Opus 5.5) | Committing and pushing report and data updates to GitHub | Reviewed the list of committed files and checked the data for identifying information before pushing. |
 | Claude Code (Opus 5.5) | Running Phase 1 robustness check using the adversarial-protocol-review skill and assisting with corrections to the analysis code, tables, and figures | Checked flagged participants and reviewed the rendered report and corrections table. |
+| Claude Code (Opus 5.5) | Implementing Phase 2 changes to the paradigm and analysis code | Walked through the paradigm and tested its main and error paths. Checked the analysis code using simulated data, quick model fits, and full test renders. |
+| Claude Code (Opus 5.5) | Implementing the bonus-payment tooling, including the private `bonuses.csv` export | Tested on made-up and simulated data, including a planted mismatch. |
 
 I wrote all of the text in this report myself. AI tools were not used to write, rewrite or paraphrase it, and were not used to generate, alter, or impute any participant data. I take full responsibility for the content of this report, including any errors introduced by AI tools.
 
@@ -312,12 +314,91 @@ comparison_plot <- function(..., pair = c("unchosen", "chosen")) {
           panel.grid.minor = element_blank(), panel.grid.major.y = element_blank(),
           plot.margin = margin(5.5, 125, 5.5, 5.5))
 }
+# Phase 2 preregistered exclusion levels, applied on top of read_phase() (completion, the
+# practice termination rule, and the trial-level drop of missed final choices). OR within a
+# level; each level also excludes everyone the levels above it exclude.
+#   Primary: original Experiment 2 rule, attention accuracy < 10% or nonresponses > 90%
+#     (missed responses count as incorrect).
+#   Strict: + failed the deliberation comprehension check on both attempts, attention
+#     accuracy < 50%, or the page was hidden at any time during the Outcome Announcement.
+#   Very conservative: + missed either comprehension check on the first attempt, any
+#     attention check wrong, or the page was hidden at any time
+#     from the start of the Deliberation Phase to the end of the Outcome Announcement.
+# Phase 1 has no comprehension or tab records, so only the primary rule applies to it.
+participant_checks <- function(d) {
+  t <- d$trials |> filter(participant_id %in% d$keep$participant_id) |>
+    mutate(trial_index = as.numeric(trial_index)) |> arrange(participant_id, trial_index)
+  checks <- d$keep |>
+    select(participant_id, n_attention_checks, n_attention_correct,
+           attention_accuracy, attention_nonresponse_rate) |>
+    left_join(t |> filter(task == "final_choice") |> group_by(participant_id) |>
+                summarise(final_timeouts = sum(as_bool(timed_out)), .groups = "drop"),
+              by = "participant_id") |>
+    mutate(final_timeouts = coalesce(final_timeouts, 0L))
+  comp <- if (!any(t$task == "comprehension")) tibble(participant_id = character()) else
+    t |> filter(task == "comprehension") |>
+    mutate(attempt = as.integer(attempt), correct = as_bool(correct)) |>
+    group_by(participant_id) |>
+    summarise(ratings_first_wrong = any(phase == "ratings" & attempt == 1 & !correct),
+              deliberation_first_wrong = any(phase == "deliberation" & attempt == 1 & !correct),
+              deliberation_failed_twice = any(phase == "deliberation" & attempt == 2 & !correct),
+              .groups = "drop")
+  # Tab fields are running totals saved at the end of every trial, so the change across a
+  # window is the time hidden (and the number of times hidden) inside it.
+  away <- if (!"tab_hidden_ms" %in% names(t)) tibble(participant_id = character()) else
+    t |> group_by(participant_id) |> group_modify(function(x, key) {
+      ms <- coalesce(as.numeric(x$tab_hidden_ms), 0)
+      n <- coalesce(as.numeric(x$tab_hidden_count), 0)
+      outcomes <- which(x$task == "outcome_learning")
+      start <- which(x$task == "title_slide" & x$phase %in% "enter_deliberation")
+      if (!length(outcomes) || !length(start)) return(tibble(tab_total_ms = max(ms)))
+      before <- function(i) if (i > 1) c(ms[i - 1], n[i - 1]) else c(0, 0)
+      end <- c(ms[max(outcomes)], n[max(outcomes)])
+      o <- before(min(outcomes)); l <- before(min(start))
+      tibble(tab_total_ms = max(ms),
+             away_outcomes_ms = end[1] - o[1], away_outcomes = end[1] > o[1] | end[2] > o[2],
+             away_learning_ms = end[1] - l[1], away_learning = end[1] > l[1] | end[2] > l[2])
+    }) |> ungroup()
+  checks |> left_join(comp, by = "participant_id") |> left_join(away, by = "participant_id")
+}
+exclusion_levels <- function(checks) {
+  for (col in c("ratings_first_wrong", "deliberation_first_wrong", "deliberation_failed_twice",
+                "away_outcomes", "away_learning"))
+    if (!col %in% names(checks)) checks[[col]] <- NA
+  no <- function(x) coalesce(x, FALSE)
+  checks |> mutate(
+    excl_primary = no(attention_accuracy < 0.10 | attention_nonresponse_rate > 0.90),
+    excl_strict = excl_primary | no(deliberation_failed_twice) | no(attention_accuracy < 0.50) |
+      no(away_outcomes),
+    excl_very_conservative = excl_strict | no(ratings_first_wrong) | no(deliberation_first_wrong) |
+      n_attention_correct < n_attention_checks | no(away_learning))
+}
+# Deliberation-pair consistency (Phase 2 secondary analysis; Phase 1 post hoc): same picture chosen in all three deliberation rounds; a missed practice
+# choice counts by its repeat.
+pair_consistency <- function(d) d$retained |>
+  filter(task %in% c("deliberation", "repeat_deliberation", "final_deliberation"),
+         !as_bool(timed_out), !is.na(chosen_image), chosen_image != "") |>
+  mutate(trial_index = as.numeric(trial_index)) |> arrange(trial_index) |>
+  group_by(participant_id, pair_id, round) |> slice_tail(n = 1) |>
+  group_by(participant_id, pair_id) |>
+  summarise(consistent = n() == 3 & n_distinct(chosen_image) == 1, .groups = "drop")
+restrict_phase <- function(d, drop_ids) {
+  if (is.null(d)) return(NULL)
+  for (part in c("keep", "retained", "choices")) d[[part]] <- filter(d[[part]], !participant_id %in% drop_ids)
+  d$model_data <- d$model_data |> filter(!participant_id %in% drop_ids) |> droplevels()
+  d
+}
+
 phase1 <- read_phase(experiment_id)
 phase2 <- read_phase(experiment_id_phase2)
 have_data <- !is.null(phase1)
 have_phase2 <- !is.null(phase2)
 phase1_fits <- fit_phase(phase1)
-phase2_fits <- fit_phase(phase2)
+# Phase 2 primary analysis: the primary exclusion level.
+phase2_checks <- if (have_phase2) exclusion_levels(participant_checks(phase2)) else NULL
+phase2_primary <- if (have_phase2)
+  restrict_phase(phase2, phase2_checks$participant_id[phase2_checks$excl_primary]) else NULL
+phase2_fits <- fit_phase(phase2_primary)
 phase1_estimates <- model_summary(phase1_fits)
 phase2_estimates <- model_summary(phase2_fits)
 format_hpdi <- function(lower, upper) ifelse(is.na(lower) | is.na(upper), "Not available",
@@ -348,9 +429,9 @@ key_rows <- bind_rows(
   key_row("Original", original, original_n, TRUE),
   key_row("Phase 1: replication", key_phase1_estimates, key_phase1_n, !is.null(key_phase1_data)),
   key_row("Phase 2: extension", phase2_estimates,
-          if (is.null(phase2)) NA_integer_ else n_distinct(phase2$model_data$pid), !is.null(phase2))
+          if (is.null(phase2)) NA_integer_ else n_distinct(phase2_primary$model_data$pid), !is.null(phase2))
 )
-key_rows |> knitr::kable(caption = "Unchosen-category model intercept: odds of choosing the category paired with a rewarded chosen item. OR below1 indicates the predicted inverse preference. Original: Wang et al. (2026), section3.2; Phase 1: posterior median OR and exponentiated log-odds HPDI.")
+key_rows |> knitr::kable(caption = "Unchosen-category model intercept: odds of choosing the category paired with a rewarded chosen item. OR below 1 indicates the predicted inverse preference. Original: Wang et al. (2026), section 3.2; Phase 1 and Phase 2: posterior median OR and exponentiated log-odds HPDI; Phase 2 uses the Primary exclusion level.")
 ```
 
 # Phase 1: Replication
@@ -686,9 +767,9 @@ bind_rows(original |> mutate(Study = "Original: Exp1"),
 #| echo: false
 if (nrow(phase1_estimates)) phase1_estimates |>
   filter(pair_type == "unchosen") |>
-  transmute(`Predicted direction (OR<1)` = odds_ratio < 1,
-    `95% HPDI below1` = upper < 1,
-    `95% HPDI includes original0.69` = lower <= 0.69 & upper >= 0.69) |>
+  transmute(`Predicted direction (OR < 1)` = odds_ratio < 1,
+    `95% HPDI below 1` = upper < 1,
+    `95% HPDI includes original 0.69` = lower <= 0.69 & upper >= 0.69) |>
   knitr::kable(caption = "Replication checks for the primary unchosen-category estimate: predicted direction, HPDI below 1, and whether the HPDI includes the original OR.")
 ```
 
@@ -1048,6 +1129,8 @@ For attention checks, 80 of 115 participants answered all questions correctly. A
 
 The unchosen-item effect tended to weaken over the course of the session (OR = 1.07 per 12 trials, 95% HPDI [0.99, 1.15], P(OR > 1) = 0.97), although the credible interval included 1. The chosen-item effect remained relatively stable (OR = 1.01, 95% HPDI [0.93, 1.09]). Median response times also decreased from 1,598 ms in the first block of 12 trials to 1,111 ms in the last block.
 
+In a post hoc analysis, 78% of deliberation pairs were consistent, meaning the same picture was chosen in all three rounds. The model restricted to trials where both pairs the trial’s categories came from were consistent suggested a stronger unchosen-item effect (OR = 0.70, 95% HPDI [0.50, 1.01]) than the model using all trials (OR = 0.82, 95% HPDI [0.62, 1.09]), although both intervals included 1.
+
 Finally, reanalyzing the original data using the current analysis criteria showed that both effects remained: the unchosen-item effect (OR = 0.71, 95% HPDI [0.54, 0.95]) and the chosen-item effect (OR = 2.07, 95% HPDI [1.49, 2.93]). These findings suggest that differences in stimuli and data processing do not fully explain the weaker effect observed in the replication.
 
 ```{r}
@@ -1189,6 +1272,54 @@ cat("\n\n")
 ```
 
 ```{r}
+#| label: posthoc-consistency
+#| dependson: analysis-functions
+#| eval: !expr have_data
+#| cache: true
+#| cache.extra: !expr list(id = experiment_id, hashes = tools::md5sum(analysis_input_files[file.exists(analysis_input_files)]), rstanarm = as.character(packageVersion("rstanarm")))
+#| results: asis
+# Post hoc (decided after Phase 1, before Phase 2; reported whatever it shows): is the
+# unchosen-item effect stronger when both deliberation pairs in a final choice were chosen
+# consistently (same picture in all three rounds)? Same definition and model as the
+# preregistered Phase 2 secondary analysis.
+ph_consistency <- pair_consistency(phase1)
+ph_cons_trials <- phase1$model_data |> filter(pair_type == "unchosen") |>
+  left_join(rename(ph_consistency, left_source_pair = pair_id, consistent_left = consistent),
+            by = c("participant_id", "left_source_pair")) |>
+  left_join(rename(ph_consistency, right_source_pair = pair_id, consistent_right = consistent),
+            by = c("participant_id", "right_source_pair")) |>
+  mutate(both_consistent = coalesce(consistent_left, FALSE) & coalesce(consistent_right, FALSE))
+ph_consistency |> summarise(Participants = n_distinct(participant_id), Pairs = n(),
+                            `Consistent pairs` = sum(consistent), `Proportion consistent` = mean(consistent)) |>
+  knitr::kable(digits = 3, caption = "Post hoc: deliberation pairs chosen consistently across all three rounds (Phase 1 analysed sample).") |> print()
+cat("
+
+")
+ph_cons_trials |> group_by(`Both pairs consistent` = both_consistent, participant_id) |>
+  summarise(p = mean(p_ns), trials = n(), .groups = "drop") |>
+  group_by(`Both pairs consistent`) |>
+  summarise(Participants = n(), Trials = sum(trials), `Mean P(chose NS+)` = mean(p), .groups = "drop") |>
+  knitr::kable(digits = 3, caption = "Post hoc: mean per-participant P(chose NS+) on unchosen pairs, by whether both pairs in the trial were consistent.") |> print()
+cat("
+
+")
+ph_cons_fit <- fit_source_model(droplevels(filter(ph_cons_trials, both_consistent)),
+  p_ns ~ z_score_norm_drate_by_outcome + (1 | pid))
+or_summary(ph_cons_fit) |>
+  transmute(Model = "Unchosen pairs, both pairs consistent",
+            N = n_distinct(filter(ph_cons_trials, both_consistent)$pid), Trials = sum(ph_cons_trials$both_consistent),
+            OR = odds_ratio, `95% HPDI` = format_hpdi(lower, upper), `P(OR < 1)` = posterior_probability_below_one) |>
+  knitr::kable(digits = 3, caption = "Post hoc: primary unchosen model fitted to trials where both deliberation pairs were consistent.") |> print()
+cat("
+
+")
+print(knitr::kable(diagnostics(list(`Consistent pairs` = ph_cons_fit)), digits = 3, caption = "MCMC diagnostics for the post hoc consistency model."))
+cat("
+
+")
+```
+
+```{r}
 #| label: posthoc-original-aligned
 #| dependson: analysis-functions
 #| eval: !expr have_data
@@ -1320,45 +1451,52 @@ Overall, the replication estimate remains compatible with the original effect, a
 
 ## Rationale
 
-Phase 1 did not successfully replicate the primary unchosen-item effect, although the effect was in the predicted direction. One possible reason is insufficient statistical power. The original power analysis targeted 80% power, leaving about a 20% chance of missing the effect even if it was present at the assumed magnitude. The original effect size may also have been overestimated, so the true effect could be smaller. Phase 2 may therefore use a larger sample to improve power and obtain a more precise estimate.
+Phase 1 did not provide credible evidence for the primary unchosen-item effect, although the effect was in the predicted direction. One possible reason is insufficient statistical power, especially if the original effect size was overestimated. Phase 2 will keep the sample size at 118 due to budget constraints and test whether procedural changes recover the effect at the original planned power.
 
-Other possible explanations include differences in task instructions, understanding, and engagement. Phase 1 used shorter, rewritten instructions and spread the deliberation instructions across practice rounds, which may have affected how participants understood the task. Phase 2 will more closely follow the original instructions and may add a comprehension check to assess understanding without revealing the hypothesis. In Phase 1, participants who failed attention checks often pressed J or K instead of the displayed letter, suggesting confusion with the choice keys. Phase 2 may add an attention-check practice and apply the original Experiment 2 attention-check exclusion rule. Additional measures of engagement may also be included. Finally, the unchosen-item effect weakened across trials, possibly due to fatigue or less stable inferred values. Phase 2 may address this by reducing the number of trials or examining the effect separately in early and late trials.
+Other possible explanations include differences in task instructions and understanding. Phase 1 departed from the original materials, and post hoc checks showed confusion between the attention-check and choice keys. Phase 2 will more closely follow the original materials and strengthen checks of task understanding.
+
+Limited engagement may also have contributed. Phase 2 will add a performance bonus to encourage participants to use what they learned and measure engagement to assess whether the result holds when less engaged participants are excluded.
+
+The inference about the unchosen item’s value may depend on remembering which chosen item was rewarded and which unchosen item it was paired with, and on making consistent choices during deliberation. Phase 1 did not measure choice and outcome memory, while a post hoc analysis suggested a role for choice consistency. Phase 2 will revise the memory test and include preregistered analyses of memory and choice consistency.
+
+Finally, the unchosen-item effect tended to weaken across trials in a post hoc analysis, possibly due to fatigue or less stable inferred values. Phase 2 will keep all 48 trials to preserve the number of observations and comparability with Phase 1, while examining how the effect changes across trial position in a preregistered analysis.
 
 ## Changes from Phase 1
 
-Rows marked Proposed describe changes that have not yet been finalized for Phase 2.
+| # | Category | Phase 1 | Phase 2 | Why |
+|---|---|---|---|---|
+| 1 | Instructions and materials | Shortened, rewritten instructions and a different reward icon. Phase names appeared as instruction-page headings, with a Continue button and no separate title slides. | Original instruction text and reward visuals, with typo fixes and brief clarifications about ratings, timing, and the bonus. Timed title slides followed by fewer, fuller instruction pages advanced with the spacebar. Memory introduction describes “a short memory test.” | Reduce differences from the original materials and improve task understanding. |
+| 2 | Deliberation instructions | Spread across practice rounds. | All presented before Practice Round 1. | Explain the full deliberation task before participants begin, as in the original experiment. |
+| 3 | Deliberation practice timing | 5-s response window, following the paper’s description. | 7-s response window, following the original data. | Allow more time for deliberation choices and reduce practice exclusions and costs. |
+| 4 | Reading time | No minimum. | A 2-s minimum reading time before each instruction page can be advanced. | Prevent accidental page skipping from double-pressing the spacebar and discourage reading too quickly. |
+| 5 | Comprehension checks | None. | One question each for ratings and deliberation. Incorrect answers lead to the relevant instruction pages being shown again and a retry, followed by the correct answer if needed. | Support and assess task understanding. |
+| 6 | Attention-check practice | None. | A practice letter, with a reminder, retry, and explanation after incorrect responses. | Reduce the confusion between attention-check and choice keys observed in Phase 1. |
+| 7 | Attention-check exclusion | Attention-check performance did not affect exclusion. | Add the original paper’s Experiment 2 attention-check exclusion rule to the primary analysis. | Exclude participants showing very low attention-check performance. |
+| 8 | Tab monitoring | None. | Record when the task page is hidden, with monitoring disclosed in the consent. | Identify periods when participants may have missed task information. |
+| 9 | Stricter exclusions | None. | Two secondary exclusion levels, Strict and Very conservative, using comprehension, attention checks, and tab absence. | Assess whether the result holds with stronger filtering for understanding and engagement. |
+| 10 | Trials | 48 trials. | 48 trials, with a preregistered test across trial position. | Examine the tendency for the effect to weaken across trials. |
+| 11 | Bonus | None. | A performance bonus for valuable final choices, defined below. Described in the consent and final instructions, with the earned amount shown at debrief. | Give participants a reason to use what they learned without explicitly directing their choices. |
+| 12 | Memory test | Four chosen cues. Asked whether participants chose each picture; pairing asked only after correct recognition. | Two chosen and two unchosen cues. Asked whether participants saw each picture during deliberation. After any “yes,” ask about pairing, which item was chosen, and its outcome. Responses following “yes” to a new item are recorded but not scored. | Assess memory for both chosen and unchosen items and test whether choice and outcome memory help explain the effect. |
 
-| \# | Category | Phase 1 | Phase 2 | Why |
-|---------------|---------------|---------------|---------------|---------------|
-| 1 | Sample | 115 analysed participants; 118 planned | Proposed: Recruit a larger sample if budget allows; final N TBD | Increase power and obtain a more precise estimate, especially if the true effect is smaller than originally estimated. |
-| 2 | Sample | No specified Prolific approval-rate filter | Proposed: Require a Prolific approval rate of at least 95% | Better match the original study's MTurk recruitment criteria. |
-| 3 | Instructions | Shortened, rewritten instructions that omitted some of the original framing | Use the original instructions with minor formatting changes and typo corrections | Restore the original framing and reduce differences in task understanding. |
-| 4 | Instructions | Deliberation instructions spread across practice rounds | Present all deliberation instructions before the first practice round | Better match the original procedure. |
-| 5 | Instructions | No minimum instruction reading time | Proposed: Add a minimum reading time before participants can continue; duration TBD | Encourage careful reading of the instructions. |
-| 6 | Checks | No comprehension check | Proposed: Add a comprehension check. Incorrect answers return participants to the relevant instruction page for a second attempt. After a second failure: (A) show the correct answer and continue but exclude from analysis, (B) repeat until correct, or (C) end the session. Final option TBD. | Check task understanding without revealing the inferred-value relationship. |
-| 7 | Checks | No attention-check practice before final choices | Proposed: Add an attention-check practice. Incorrect responses trigger a reminder to press the displayed letter rather than J or K, after which participants continue. | Reduce confusion between attention-check keys and choice-response keys. |
-| 8 | Checks | Attention-check failures did not lead to exclusion | Proposed: Apply the original Experiment 2 exclusion rule: exclude participants with accuracy below 10% or nonresponses on more than 90% of attention checks. | Exclude participants showing very low attention-check performance despite practice. |
-| 9 | Measurement | No tab-switch logging | Record tab switches during the task. | Provide an additional measure of participant engagement. |
-| 10 | Checks | No exclusion based on tab switching | Proposed: Exclude participants based on a preregistered tab-switch criterion; threshold TBD. | Identify participants who may have disengaged from the task. |
-| 11 | Trials | Original number of trials | Proposed: Option A: Reduce the number of trials. Option B: Keep the original number of trials and preregister an early-versus-late analysis of the unchosen-item effect. | Option A may reduce fatigue but would provide fewer observations for estimating individual differences and trial-level effects. Option B would allow us to test whether the effect weakens over time without changing the task or reducing the number of observations. |
+Note. The bonus is $0.01 per valuable final choice, up to $0.48 across the 48 final choices. A valuable choice selects the category whose chosen item was rewarded in a chosen pair, or the category whose chosen partner was not rewarded in an unchosen pair. Participants are not told which choices count as valuable and receive no feedback during choices.
 
 Everything not listed above is identical to Phase 1.
 
 ## Power and sample
 
-The final sample size for Phase 2 will depend on the available budget. Three approaches are being considered. The first is to target 95% power to detect the original effect using the same power analysis method as the Phase 1 preregistration, which would require 194 participants. The second is to recruit 2.5 times the original sample size (N = 308), which would provide approximately 99% power to detect the original effect. The third is a sequential design with preregistered interim analyses and stopping rules, allowing data collection in batches up to a maximum sample size determined by the budget.
+Phase 2 will retain the planned sample size of 118 from Phase 1 due to budget constraints. At N = 118, power to detect the original effect is 80.2% using the original authors’ t-test planning approximation, also used in the Phase 1 preregistration. Using the precision of the actual Phase 1 model, model-based power is 74.1% for the original effect (OR = 0.69) and 28.2% for the Phase 1 estimate (OR = 0.82). The expected interval width is approximately the same as in Phase 1 (0.99 times as wide).
 
-A larger sample is expected to provide a more precise estimate than Phase 1, with the interval width decreasing to approximately 77% of the Phase 1 width at N = 194 and 61% at N = 308. However, if the true effect is closer to the smaller Phase 1 estimate (OR = 0.82), even 308 participants would provide only about 61% power, and approximately 480 participants would be needed to detect it reliably. The sequential approach may offer more flexibility under budget constraints. The final sample size and, if applicable, stopping rules will be decided and preregistered before data collection.
+Phase 2 is therefore reasonably powered for the original effect, but has low power for an effect as small as the Phase 1 estimate. A null result would remain difficult to interpret.
 
 ```{r}
 #| label: phase2-power
-# Candidate Phase 2 sample sizes named in the text (final N follows the budget):
-# 194 = 95% power with the Phase 1 preregistration's method (original authors' one-sample
-# t-test approximation, original Exp 1 d); 308 = 2.5 x the original N; 600 for reference.
-# Model-based columns: normal approximation that scales the primary model's log-OR posterior
-# SD by sqrt(N_basis / N) (Phase 1 posterior if fitted, else the original HPDI).
-phase2_planned_n <- NA_integer_
-phase2_candidate_n <- c(194L, 308L, 600L)
+# Planned Phase 2 sample: N = 118, the same as the Phase 1 plan (budget decision).
+# t-test column: the Phase 1 preregistration's method (original authors' one-sample t-test
+# approximation, original Exp 1 d). Model-based columns: normal approximation that scales the
+# primary model's log-OR posterior SD by sqrt(N_basis / N) (Phase 1 posterior if fitted, else
+# the original HPDI).
+phase2_planned_n <- 118L
+phase2_candidate_n <- phase2_planned_n
 if (!is.null(phase1_fits)) {
   basis_draws <- as.matrix(phase1_fits$unchosen)[, "(Intercept)"]
   basis <- list(label = "Phase 1", n = attr(phase1_fits, "N"), sd = sd(basis_draws), or = exp(median(basis_draws)))
@@ -1376,7 +1514,7 @@ tibble(N = phase2_candidate_n) |>
   mutate(across(starts_with("Power"), ~ scales::percent(.x, accuracy = 0.1)),
          `Interval width relative to Phase 1` = round(`Interval width relative to Phase 1`, 2)) |>
   knitr::kable(caption = sprintf(paste0(
-    "Candidate Phase 2 sample sizes. t-test method: the original authors' one-sample t-test approximation used for the ",
+    "Planned Phase 2 sample size. t-test method: the original authors' one-sample t-test approximation used for the ",
     "Phase 1 preregistration (d = %.3f). Model-based: the primary model's log-odds posterior SD (%.3f at N = %d, %s) ",
     "scaled by the square root of N; power is the probability that the 95%% interval excludes OR = 1. %s OR = %.2f."),
     original_d, basis$sd, basis$n, basis$label, basis$label, basis$or))
@@ -1384,13 +1522,40 @@ tibble(N = phase2_candidate_n) |>
 
 ## Analysis plan
 
-The primary analysis will follow the same approach as Phase 1, using a multilevel Bayesian logistic regression on unchosen-category trials, with the rating covariate and a participant random intercept. The model will be fitted to Phase 2 data alone, and the effect will be reported as an odds ratio (OR) with a 95% HPDI. The secondary analyses will include the chosen-category model and the combined model, as in Phase 1.
+The primary confirmatory analysis will use the same multilevel Bayesian logistic regression as Phase 1, fitted to Phase 2 unchosen-pair trials, with the rating covariate, a random intercept for each participant, and the same priors. The effect will be reported as an odds ratio (OR) with its 95% HPDI. The prediction is OR < 1. The rescue will be considered successful if the 95% HPDI for the primary unchosen-item OR lies entirely below 1 under the Primary exclusion level.
 
-The same exclusion rules from Phase 1 will apply: sessions will end if participants miss the repeated practice choice, and incomplete sessions will be excluded. Phase 2 will also adopt the original Experiment 2 attention-check exclusion rule, excluding participants with accuracy below 10% or nonresponses on more than 90% of attention checks. Additional exclusion criteria based on comprehension-check failures or tab switching may be added.
+At all exclusion levels, a session will end after a missed repeated practice choice. Following the Phase 1 robustness correction, a person will be excluded if any of their sessions ended this way. Incomplete sessions will also be excluded. Missed final choices will be dropped individually rather than causing participant exclusion.
 
-If the original number of trials is retained, an additional analysis may test whether the unchosen-item effect changes between early and late trials by including trial position as a predictor. If a sequential sampling approach is selected, the timing of interim analyses, stopping criteria, and maximum sample size will be preregistered before data collection.
+| Exclusion level | Understanding | Attention checks | Page visibility |
+|---|---|---|---|
+| Primary | No additional exclusion. | Accuracy below 10% or no response on more than 90% of checks, following the original Experiment 2 rule. | No exclusion. |
+| Strict (secondary) | Failed the deliberation comprehension check on both attempts. | Accuracy below 50%. | Page hidden while the four outcomes were shown. This window does not include the phase’s title slide or instruction page. |
+| Very conservative (secondary) | Failed either the ratings or deliberation comprehension check on the first attempt. | Any incorrect or missed attention check. | Page hidden at any time from the start of the Deliberation Phase through the end of the Outcome Announcement. |
 
-I will also report an exploratory pooled estimate combining Phase 1 and Phase 2 data. Additional exploratory analyses may examine response times and memory performance.
+A missed attention check counts as incorrect. Within each level, meeting any one exclusion criterion is sufficient for exclusion. Each level also excludes everyone excluded at the levels above it. The numbers excluded and retained under each level, and the duration of participants’ absences from the page, will be reported. Unless otherwise stated, analyses will use the Primary exclusion level.
+
+Preregistered secondary analyses will repeat the primary model under the Strict and Very conservative exclusions, predicting OR < 1 and estimates further below 1 than in the primary analysis, but with wider intervals because fewer participants remain. The chosen-pair model and combined model will follow Phase 1, with OR > 1 predicted for the chosen-item effect.
+
+Trial position will be coded from 1 to 48, centred at 24.5 and divided by 12. It will be added to the unchosen-pair model, and the combined model will include trial position and its interaction with pair type. The prediction is that the unchosen-item effect weakens across trials, moving towards OR = 1.
+
+A further secondary analysis will repeat the primary model using only trials in which both deliberation pairs that the trial’s categories came from were consistent. A pair is consistent if the same picture was chosen in all three deliberation rounds. When a practice choice was missed, its repeated presentation will determine the choice for that round. The prediction is OR < 1, potentially with a stronger effect than in the full analysis.
+
+Preregistered exploratory analyses will add each of two memory moderators separately to the primary unchosen-pair model:
+
+- The number of the trial’s two pairs with the full memory chain correct (0–2). This model will include only trials where both cues were recognised. An unrecognised cue is treated as unknown rather than forgotten.
+- Each participant’s mean chain score across the four old cues, divided by 4 and centred at the sample mean.
+
+Chain scoring follows recognition → pairing → choice → outcome. Each answer earns a point only if it and all preceding answers were correct. Each old cue therefore receives a score from 0 to 4, with an unrecognised cue scoring 0. Responses to new cues do not contribute to these scores.
+
+Descriptive tables will report how many cues reach each step of the chain, overall and separately for consistent and inconsistent pairs. The number of trials included in the trial-level memory model will also be reported. These analyses are exploratory and have no directional predictions.
+
+An exploratory pooled analysis will combine Phase 1 and Phase 2 using the primary model with phase added as a predictor, coded −0.5 for Phase 1 and +0.5 for Phase 2. The Primary exclusion rule will be applied to both phases. Any phase difference will reflect the procedural changes together rather than any single change.
+
+A sensitivity analysis will apply only the completion and person-level practice rules, without participant exclusions based on attention, comprehension, tab absence, or final-choice timeouts. Missed final choices will still be dropped individually. RT models and descriptive memory analyses will follow Phase 1. These analyses have no directional predictions.
+
+Choice models with divergences will be refitted with tighter sampler settings; exploratory RT estimates will be reported only if the maximum Rhat is ≤ 1.01, the minimum effective sample size is ≥ 400, and there are no divergences.
+
+Before payment, each participant’s bonus will be recomputed from the recorded final-choice trials using the bonus rule described above.
 
 ## Results
 
@@ -1412,18 +1577,265 @@ if (!have_phase2) {
 ```{r}
 #| label: phase2-results
 #| eval: !expr have_phase2
-model_summary(phase2_fits) |> knitr::kable(digits = 3)
-diagnostics(phase2_fits) |> knitr::kable(digits = 3)
+model_summary(phase2_fits) |> knitr::kable(digits = 3, caption = "Phase 2 primary (unchosen pairs) and chosen-pair models, Primary exclusion level: posterior median OR, exponentiated log-odds 95% HPDI, and P(OR < 1).")
+diagnostics(phase2_fits) |> knitr::kable(digits = 3, caption = "MCMC diagnostics for the Phase 2 primary, chosen-pair and combined models.")
+```
+
+```{r}
+#| label: phase2-verdict
+#| eval: !expr have_phase2
+#| echo: false
+# Preregistered success criterion (Analysis plan): the 95% HPDI for the primary unchosen-item
+# OR lies entirely below 1 under the Primary exclusion level. Same checks as Phase 1.
+if (nrow(phase2_estimates)) phase2_estimates |>
+  filter(pair_type == "unchosen") |>
+  transmute(N, OR = odds_ratio, `95% HPDI` = format_hpdi(lower, upper),
+    `Predicted direction (OR < 1)` = odds_ratio < 1,
+    `Success criterion met (95% HPDI entirely below 1)` = upper < 1,
+    `95% HPDI includes original 0.69` = lower <= 0.69 & upper >= 0.69) |>
+  knitr::kable(digits = 3, caption = "Phase 2 preregistered success criterion for the primary unchosen-category estimate (Primary exclusion level), with the same checks as Phase 1.")
+```
+
+```{r}
+#| label: phase2-exclusions
+#| eval: !expr have_phase2
+#| results: asis
+# Who each preregistered exclusion level removes (see the exclusion functions under Key
+# statistics). Counts are of completed, retained sessions; rules overlap.
+rule_counts <- phase2_checks |> summarise(
+  `Analysed before exclusions` = n(),
+  `Primary: attention < 10% or nonresponse > 90%` = sum(excl_primary),
+  `Strict: failed deliberation check twice` = sum(coalesce(deliberation_failed_twice, FALSE)),
+  `Strict: attention < 50%` = sum(coalesce(attention_accuracy < 0.5, FALSE)),
+  `Strict: page hidden during Outcome Announcement` = sum(coalesce(away_outcomes, FALSE)),
+  `Strict: total excluded` = sum(excl_strict),
+  `Very conservative: a check missed on the first attempt` =
+    sum(coalesce(ratings_first_wrong, FALSE) | coalesce(deliberation_first_wrong, FALSE)),
+  `Very conservative: any attention check wrong` = sum(n_attention_correct < n_attention_checks),
+  `Very conservative: page hidden, Deliberation to Outcome Announcement` = sum(coalesce(away_learning, FALSE)),
+  `Very conservative: total excluded` = sum(excl_very_conservative)) |>
+  pivot_longer(everything(), names_to = "Rule", values_to = "Participants")
+print(knitr::kable(rule_counts, caption = "Phase 2 exclusions by preregistered level. Each level also excludes everyone excluded by the levels above it."))
+cat("\n\n")
+phase2_checks |>
+  summarise(`Participants` = n(),
+            `Page ever hidden` = sum(coalesce(tab_total_ms, 0) > 0),
+            `Median total time hidden, if hidden (s)` = median(tab_total_ms[coalesce(tab_total_ms, 0) > 0]) / 1000,
+            `Hidden during Outcome Announcement` = sum(coalesce(away_outcomes, FALSE)),
+            `Median time hidden there, if hidden (s)` =
+              median(away_outcomes_ms[coalesce(away_outcomes, FALSE)]) / 1000) |>
+  knitr::kable(digits = 1, caption = "Descriptive: time the page was hidden (tab switched or window minimised) during the whole session and during the Outcome Announcement.") |> print()
+cat("\n\n")
+```
+
+```{r}
+#| label: phase2-secondary
+#| dependson: analysis-functions
+#| eval: !expr have_phase2
+#| cache: true
+#| cache.extra: !expr list(ids = c(experiment_id, experiment_id_phase2), hashes = tools::md5sum(analysis_input_files[file.exists(analysis_input_files)]), rstanarm = as.character(packageVersion("rstanarm")))
+#| results: asis
+# Preregistered secondary (confirmatory) and exploratory Phase 2 analyses. All use the
+# primary model's priors and sampler settings (fit_source_model) and the rating covariate.
+safe_fit <- function(data, formula, needs = character()) {
+  ok <- n_distinct(data$pid) >= 2 && n_distinct(data$p_ns) == 2 &&
+    all(vapply(needs, function(v) n_distinct(data[[v]]) > 1, logical(1)))
+  if (!ok) return(NULL)
+  fit <- fit_source_model(droplevels(data), formula)
+  attr(fit, "N") <- n_distinct(data$pid); attr(fit, "trials") <- nrow(data)
+  fit
+}
+unchosen_formula <- p_ns ~ z_score_norm_drate_by_outcome + (1 | pid)
+unchosen_of <- function(d) filter(d$model_data, pair_type == "unchosen")
+with_position <- function(x) mutate(x, position_c = (as.numeric(choice_number) - 24.5) / 12)
+# Memory per deliberation pair (one old cue each), scored as a chain: each answer counts only
+# if the previous one was correct (recognition -> pairing -> choice -> outcome), so the chain
+# score per cue is 0-4 and a "no" to an old cue scores 0. full_chain = all four correct.
+pair_memory <- function(d) {
+  old <- d$retained |> filter(task == "item_memory", as_bool(is_old)) |>
+    transmute(participant_id, memory_id, pair_id, recognized = as_bool(correct))
+  follow <- d$retained |>
+    filter(task %in% c("associative_memory", "choice_memory", "outcome_memory"), as_bool(scored)) |>
+    transmute(participant_id, memory_id, task, correct = as_bool(correct)) |>
+    pivot_wider(names_from = task, values_from = correct)
+  for (col in c("associative_memory", "choice_memory", "outcome_memory"))
+    if (!col %in% names(follow)) follow[[col]] <- logical(nrow(follow))
+  old |> left_join(follow, by = c("participant_id", "memory_id")) |>
+    mutate(across(c(associative_memory, choice_memory, outcome_memory), ~ coalesce(.x, FALSE)),
+           pairing_ok = recognized & associative_memory,
+           choice_ok = pairing_ok & choice_memory,
+           outcome_ok = choice_ok & outcome_memory,
+           chain = recognized + pairing_ok + choice_ok + outcome_ok,
+           full_chain = chain == 4)
+}
+consistency <- pair_consistency(phase2_primary)
+memory_pairs <- pair_memory(phase2_primary)
+memory_scores <- memory_pairs |> group_by(participant_id) |>
+  summarise(memory_score = mean(chain) / 4, .groups = "drop")
+by_pair <- function(x, values, name) x |>
+  left_join(rename(values, left_source_pair = pair_id, !!paste0(name, "_left") := value),
+            by = c("participant_id", "left_source_pair")) |>
+  left_join(rename(values, right_source_pair = pair_id, !!paste0(name, "_right") := value),
+            by = c("participant_id", "right_source_pair"))
+p2_unchosen <- unchosen_of(phase2_primary) |>
+  by_pair(transmute(consistency, participant_id, pair_id, value = consistent), "consistent") |>
+  by_pair(transmute(memory_pairs, participant_id, pair_id, value = recognized), "recognized") |>
+  by_pair(transmute(memory_pairs, participant_id, pair_id, value = full_chain), "chain") |>
+  # Trial-level memory: only trials where both pairs' cues were recognized (a pair whose cue was
+  # not recognized is unknown, not "not remembered"); count of the two pairs with the full chain.
+  mutate(both_consistent = coalesce(consistent_left, FALSE) & coalesce(consistent_right, FALSE),
+         both_recognized = coalesce(recognized_left, FALSE) & coalesce(recognized_right, FALSE),
+         n_full_chain = if_else(both_recognized, coalesce(chain_left, FALSE) + coalesce(chain_right, FALSE), NA_integer_)) |>
+  left_join(memory_scores, by = "participant_id") |>
+  mutate(memory_score_c = memory_score - mean(memory_score[!duplicated(participant_id)], na.rm = TRUE))
+# Pooled: Phase 1 under the Phase 2 primary rule, phase coded -0.5 (Phase 1) / +0.5 (Phase 2).
+pooled <- if (have_data) {
+  p1_checks <- exclusion_levels(participant_checks(phase1))
+  p1 <- restrict_phase(phase1, p1_checks$participant_id[p1_checks$excl_primary])
+  bind_rows(unchosen_of(p1) |> mutate(phase_c = -0.5),
+            unchosen_of(phase2_primary) |> mutate(phase_c = 0.5)) |>
+    select(participant_id, p_ns, z_score_norm_drate_by_outcome, phase_c) |>
+    mutate(pid = factor(paste(phase_c, participant_id)))
+} else NULL
+drop_level <- function(level) restrict_phase(phase2, phase2_checks$participant_id[phase2_checks[[level]]])
+secondary_fits <- list(
+  `Strict exclusions` = list(fit = safe_fit(unchosen_of(drop_level("excl_strict")), unchosen_formula),
+                             terms = "(Intercept)"),
+  `Very conservative exclusions` = list(fit = safe_fit(unchosen_of(drop_level("excl_very_conservative")), unchosen_formula),
+                                        terms = "(Intercept)"),
+  `Early vs late: unchosen pairs` = list(fit = safe_fit(with_position(unchosen_of(phase2_primary)),
+      p_ns ~ z_score_norm_drate_by_outcome + position_c + (1 | pid)),
+    terms = c("(Intercept)", "position_c")),
+  `Early vs late: pair type x position` = list(fit = safe_fit(with_position(phase2_primary$model_data),
+      p_ns ~ chosen_trial_centered * z_score_norm_drate_by_outcome + chosen_trial_centered * position_c + (1 | pid),
+      needs = "chosen_trial_centered"),
+    terms = c("position_c", "chosen_trial_centered:position_c")),
+  `Consistent pairs only` = list(fit = safe_fit(filter(p2_unchosen, both_consistent), unchosen_formula),
+                                 terms = "(Intercept)"))
+exploratory_fits <- list(
+  `Memory: pairs fully remembered in the trial (0-2; both cues recognized)` = list(fit = safe_fit(filter(p2_unchosen, !is.na(n_full_chain)),
+      p_ns ~ z_score_norm_drate_by_outcome + n_full_chain + (1 | pid), needs = "n_full_chain"),
+    terms = c("(Intercept)", "n_full_chain")),
+  `Memory: participant memory score (centred)` = list(fit = safe_fit(filter(p2_unchosen, is.finite(memory_score_c)),
+      p_ns ~ z_score_norm_drate_by_outcome + memory_score_c + (1 | pid), needs = "memory_score_c"),
+    terms = c("(Intercept)", "memory_score_c")),
+  `Pooled Phase 1 + Phase 2` = list(fit = if (is.null(pooled)) NULL else safe_fit(pooled,
+      p_ns ~ z_score_norm_drate_by_outcome + phase_c + (1 | pid), needs = "phase_c"),
+    terms = c("(Intercept)", "phase_c")),
+  `No exclusions (sensitivity)` = list(fit = safe_fit(unchosen_of(phase2), unchosen_formula),
+                                       terms = "(Intercept)"))
+term_labels <- c(`(Intercept)` = "Unchosen-item effect (intercept)",
+  position_c = "Trial position (per 12 trials)",
+  `chosen_trial_centered:position_c` = "Position x unchosen pair (difference in slope)",
+  n_full_chain = "Pairs fully remembered (per pair)", memory_score_c = "Memory chain score (per unit)",
+  phase_c = "Phase 2 minus Phase 1")
+results_table <- function(fits) imap_dfr(fits, function(m, analysis) {
+  if (is.null(m$fit)) return(tibble(Analysis = analysis, Term = "not estimable"))
+  map_dfr(m$terms, ~ or_summary(m$fit, .x) |> mutate(Term = term_labels[[.x]])) |>
+    transmute(Analysis = analysis, Term, N = attr(m$fit, "N"), Trials = attr(m$fit, "trials"),
+              OR = odds_ratio, `95% HPDI` = format_hpdi(lower, upper), `P(OR < 1)` = posterior_probability_below_one)
+})
+print(knitr::kable(results_table(secondary_fits), digits = 3,
+  caption = "Phase 2 preregistered secondary analyses. Unchosen-pair models unless noted; OR < 1 is the predicted avoidance. Position is the final-choice number (1-48), centred and scaled per 12 trials; in the pair-type model, the position term is the chosen-pair slope and the interaction is the unchosen-minus-chosen difference. Consistent pairs: the same picture chosen in all three deliberation rounds, for both pairs in the trial."))
+cat("\n\n")
+print(knitr::kable(results_table(exploratory_fits), digits = 3,
+  caption = "Phase 2 preregistered exploratory analyses. Memory is measured after the final choices. Pooled: Phase 1 under the Phase 2 primary exclusion rule plus Phase 2, with a phase indicator (-0.5/+0.5), so the intercept is the average effect. No exclusions: completion and the practice rule only."))
+cat("\n\n")
+memory_pairs |> left_join(consistency, by = c("participant_id", "pair_id")) |>
+  filter(!is.na(consistent)) |>
+  group_by(`Deliberation pair` = if_else(consistent, "Consistent", "Inconsistent")) |>
+  summarise(Pairs = n(), Recognized = mean(recognized), `+ Pairing` = mean(pairing_ok),
+            `+ Choice` = mean(choice_ok), `+ Outcome (full chain)` = mean(outcome_ok), .groups = "drop") |>
+  knitr::kable(digits = 2, caption = "Exploratory: memory for consistent and inconsistent deliberation pairs (proportion of pairs reaching each step of the memory chain).") |> print()
+cat("\n\n")
+p2_unchosen |> filter(!is.na(n_full_chain)) |>
+  group_by(`Pairs fully remembered` = n_full_chain, participant_id) |>
+  summarise(p = mean(p_ns), .groups = "drop") |>
+  group_by(`Pairs fully remembered`) |>
+  summarise(Participants = n(), `Mean P(chose NS+)` = mean(p), .groups = "drop") |>
+  knitr::kable(digits = 3, caption = "Exploratory: mean per-participant P(chose NS+) on unchosen pairs where both cues were recognized, by the number of the trial's two pairs with the full memory chain correct.") |> print()
+cat("
+
+")
+cat(sprintf("Unchosen-pair trials with both cues recognized (used for the trial-level memory model): %d of %d.
+
+",
+            sum(!is.na(p2_unchosen$n_full_chain)), nrow(p2_unchosen)))
+cat("\n\n")
+all_fits <- c(map(secondary_fits, "fit"), map(exploratory_fits, "fit"))
+print(knitr::kable(diagnostics(compact(all_fits)), digits = 3, caption = "MCMC diagnostics for the Phase 2 secondary and exploratory models."))
+cat("\n\n")
+```
+
+```{r}
+#| label: phase2-rt-memory
+#| dependson: ["exploratory-rt", "phase2-secondary"]
+#| eval: !expr have_phase2 && have_data
+#| cache: true
+#| cache.extra: !expr list(ids = c(experiment_id, experiment_id_phase2), hashes = tools::md5sum(analysis_input_files[file.exists(analysis_input_files)]), rstanarm = as.character(packageVersion("rstanarm")))
+#| results: asis
+# Exploratory, as in Phase 1: RT models and descriptive RTs and memory, using the Phase 1
+# functions (exploratory-rt chunk) on the Phase 2 primary sample.
+phase2_exploratory_choices <- prepare_exploratory_choices(phase2_primary)
+phase2_rt_fits <- fit_exploratory_rt(phase2_exploratory_choices)
+if (length(phase2_rt_fits)) {
+  # Same reporting rule as Phase 1: estimates only for models that pass the diagnostics.
+  phase2_rt_status <- exploratory_diagnostic_status(phase2_rt_fits)
+  reportable <- phase2_rt_status$Model[phase2_rt_status$`Estimates reportable`]
+  if (length(reportable)) show_exploratory_table(exploratory_fixed_effects(phase2_rt_fits[reportable]),
+    "Phase 2 exploratory Bayesian RT models (same models and priors as Phase 1). Trial type: chosen = 0, unchosen = 1.")
+  if (length(reportable) < nrow(phase2_rt_status)) cat(paste0("Estimates withheld because sampler diagnostics failed: ",
+    paste(setdiff(phase2_rt_status$Model, reportable), collapse = ", "), ".\n\n"))
+  show_exploratory_table(phase2_rt_status, "MCMC diagnostics for the Phase 2 RT models.")
+}
+show_exploratory_table(
+  phase2_exploratory_choices |> group_by(pair_type) |>
+    summarise(N = n_distinct(participant_id), Trials = n(),
+      `Mean RT (ms)` = mean(rt), `SD RT (ms)` = sd(rt), .groups = "drop"),
+  "Phase 2 exploratory final-choice RTs (primary sample).", 1)
+show_exploratory_table(
+  memory_pairs |> group_by(participant_id) |>
+    summarise(across(c(recognized, pairing_ok, choice_ok, outcome_ok), mean), .groups = "drop") |>
+    summarise(N = n(), `Recognized` = mean(recognized), `+ Pairing` = mean(pairing_ok),
+              `+ Choice` = mean(choice_ok), `+ Outcome (full chain)` = mean(outcome_ok)),
+  "Phase 2 memory for the four old cues: mean proportion of cues reaching each step of the chain (each answer counts only if the previous one was correct).", 2)
+```
+
+```{r}
+#| label: phase2-bonus-check
+#| eval: !expr have_phase2
+# Check before paying: recompute every Phase 2 bonus from trials.csv (valuable final picks,
+# adaptive_choice == TRUE, times the per-pick rate) and compare it with the bonus_usd the
+# participant saw on the debrief screen and that the export wrote to bonuses.csv.
+bonus_check <- phase2$participants |>
+  filter(!is.na(bonus_usd)) |>
+  transmute(participant_id, completed, shown_usd = as.numeric(bonus_usd),
+            rate = as.numeric(bonus_per_valuable_pick)) |>
+  left_join(phase2$trials |> filter(task == "final_choice") |>
+              group_by(participant_id) |>
+              summarise(n_final = n(), valuable_picks = sum(as_bool(adaptive_choice)), .groups = "drop"),
+            by = "participant_id") |>
+  mutate(valuable_picks = coalesce(valuable_picks, 0L),
+         recomputed_usd = round(valuable_picks * rate, 2),
+         match = abs(recomputed_usd - shown_usd) < 0.005)
+bonus_check |>
+  summarise(participants_with_bonus = n(), completed = sum(completed),
+            mismatches = sum(!match), mean_usd = mean(shown_usd), min_usd = min(shown_usd),
+            max_usd = max(shown_usd), total_usd = sum(shown_usd)) |>
+  knitr::kable(digits = 2, caption = "Phase 2 bonuses: shown on the debrief vs recomputed from the trial data.")
+if (any(!bonus_check$match))
+  bonus_check |> filter(!match) |> select(participant_id, n_final, valuable_picks, shown_usd, recomputed_usd) |>
+    knitr::kable(digits = 2, caption = "Bonus mismatches: resolve before paying.")
 ```
 
 ```{r}
 #| label: fig-phase2
 #| eval: !expr have_phase2
-#| fig-cap: "NS+ choice odds ratios and95% HPD intervals: original Experiment1, Phase1, and Phase2."
+#| fig-cap: "NS+ choice odds ratios and 95% HPD intervals: original Experiment 1, Phase 1, and Phase 2 (Primary exclusion level). OR < 1 on unchosen pairs is the predicted avoidance; OR > 1 on chosen pairs is the predicted preference."
 #| fig-width: 9
 #| fig-height: 4
-comparison_plot(`Original: Exp1` = original,
-                `Phase1` = phase1_estimates, `Phase2` = phase2_estimates)
+comparison_plot(Original = original,
+                `Phase 1` = phase1_estimates, `Phase 2` = phase2_estimates)
 ```
 
 ## Discussion

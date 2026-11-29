@@ -10,6 +10,8 @@ async function runThroughExperiment(page, options = {}) {
   let wrongAttention = false;
   let wrongAssociation = false;
   let falseAlarm = false;
+  let wrongComprehension = false;
+  let wrongPractice = false;
   await page.getByRole("button", { name: "I agree to participate" }).click();
   const deadline = Date.now() + (options.timeoutMs || 100000);
   while (Date.now() < deadline) {
@@ -51,6 +53,26 @@ async function runThroughExperiment(page, options = {}) {
         await page.keyboard.press(kind === "deliberation" ? "j" : "k");
         await page.waitForFunction(e => !document.querySelector(`[data-event="${e}"]`), event);
       }
+    } else if (kind === "comprehension") {
+      // Answer the first rating question wrongly once, so the re-read and retry path runs.
+      const { answer, phase, attempt } = await page.evaluate(() => {
+        const d = window.__jsPsych.getCurrentTrial().data;
+        return { answer: d.correct_answer, phase: d.phase, attempt: d.attempt };
+      });
+      const wrong = options.failChecks || (options.exerciseErrors && !wrongComprehension && phase === "ratings" && attempt === 1);
+      if (wrong) wrongComprehension = true;
+      const buttons = page.locator(".comprehension-option");
+      const texts = await buttons.allTextContents();
+      const index = wrong ? texts.findIndex(t => t !== answer) : texts.indexOf(answer);
+      await buttons.nth(index).click();
+      await page.waitForFunction(e => !document.querySelector(`[data-event="${e}"]`), event);
+    } else if (kind === "attention" && event.startsWith("attention-practice")) {
+      // Press J once in practice, as Phase 1 participants did, so the reminder and retry run.
+      const letter = (await screen.textContent()).trim().toLowerCase();
+      const wrong = options.failChecks || (options.exerciseErrors && !wrongPractice);
+      if (wrong) wrongPractice = true;
+      await page.keyboard.press(wrong ? "j" : letter);
+      await page.waitForFunction(e => !document.querySelector(`[data-event="${e}"]`), event);
     } else if (kind === "attention" && options.exerciseErrors && !missedAttention) {
       // Let the first letter check time out; later checks exercise a wrong key press.
       missedAttention = true;
@@ -68,11 +90,23 @@ async function runThroughExperiment(page, options = {}) {
       if (mistakenNew) falseAlarm = true;
       await page.keyboard.press(old || mistakenNew ? "1" : "0");
       await page.waitForFunction(e => !document.querySelector(`[data-event="${e}"]`), event);
+    } else if (kind === "choice-memory" || kind === "outcome-memory") {
+      // Answer from the design so the stored correctness can be checked.
+      const index = Number(event.split("-").pop());
+      const key = await page.evaluate(({ i, k }) => {
+        const item = window.__design.memory_trials[i];
+        if (k === "outcome-memory") return item.chosen_reward === 1 ? "1" : "0";
+        const leftIsCue = document.querySelector('[data-screen="choice-memory"] img').getAttribute("src").endsWith(item.image);
+        return leftIsCue === (item.cue_role === "chosen") ? "j" : "k";
+      }, { i: index, k: kind });
+      await page.keyboard.press(key);
+      await page.waitForFunction(e => !document.querySelector(`[data-event="${e}"]`), event);
     } else if (kind === "association-memory") {
       const index = Number(event.split("-").pop());
-      const answer = await page.evaluate(i => window.__design.memory_trials[i].correct_option, index);
-      const key = options.exerciseErrors && !wrongAssociation ? answer % 4 + 1 : answer;
-      wrongAssociation ||= key !== answer;
+      const answer = (await page.evaluate(i => window.__design.memory_trials[i].correct_option, index)) || 1;
+      const scored = await page.evaluate(i => window.__design.memory_trials[i].is_old, index);
+      const key = scored && options.exerciseErrors && !wrongAssociation ? answer % 4 + 1 : answer;
+      wrongAssociation ||= scored && key !== answer;
       await page.keyboard.press(String(key));
       await page.waitForFunction(e => !document.querySelector(`[data-event="${e}"]`), event);
     // Survey plugins share Continue controls. Route using the active trial task
@@ -87,7 +121,7 @@ async function runThroughExperiment(page, options = {}) {
       await page.getByRole("button", { name: "Continue", exact: true }).click();
     } else if (task === "instructions") {
       const viewport = page.viewportSize();
-      for (const element of [page.locator(".instructions-screen"), page.getByRole("button", { name: "Continue", exact: true })]) {
+      for (const element of [page.locator(".instructions-screen"), page.locator(".space-hint")]) {
         const bounds = await element.boundingBox();
         expect(bounds.x).toBeGreaterThanOrEqual(0);
         expect(bounds.y).toBeGreaterThanOrEqual(0);
@@ -95,10 +129,12 @@ async function runThroughExperiment(page, options = {}) {
         expect(bounds.y + bounds.height).toBeLessThanOrEqual(viewport.height);
       }
       if (options.screenshots) {
-        const phase = await page.evaluate(() => window.__jsPsych.getCurrentTrial().data.phase || "instructions");
-        await page.screenshot({ path: path.join(options.screenshots, "instructions-" + phase + ".png") });
+        const d = await page.evaluate(() => window.__jsPsych.getCurrentTrial().data);
+        await page.screenshot({ path: path.join(options.screenshots, "instructions-" + d.phase + "-" + d.page + ".png") });
       }
-      await page.getByRole("button", { name: "Continue", exact: true }).click();
+      const before = await page.evaluate(() => window.__jsPsych.getProgress().current_trial_global);
+      await page.keyboard.press(" ");
+      await page.waitForFunction(b => window.__jsPsych.getProgress().current_trial_global !== b, before);
     } else {
       await page.waitForTimeout(15);
     }
