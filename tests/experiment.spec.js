@@ -244,7 +244,8 @@ test("production settings retain original response windows and outcome delay", a
   await page.goto("/?preview=1");
   await page.getByRole("button", { name: "I agree to participate" }).click();
   await page.waitForFunction(() => window.__jsPsych && window.__design);
-  expect(await page.evaluate(() => EXPERIMENT.id)).toBe("wang2026-phase2");
+  // Pilot id during review/piloting; "wang2026-phase2" at launch (switch before launch).
+  expect(await page.evaluate(() => EXPERIMENT.id)).toMatch(/^wang2026-phase2(-pilot)?$/);
   expect(await page.evaluate(() => EXPERIMENT.bonus_per_valuable_pick)).toBe(0.01);
   const data = await page.evaluate(() => {
     const timeline = window.__jsPsych.getTimeline();
