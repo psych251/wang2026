@@ -35,8 +35,8 @@ const EXPERIMENT = {
 
   // Prolific: if set, participants are redirected to Prolific when they finish.
   // Leave empty for local testing or non-Prolific samples.
-  // Phase 1 code was "CB0RQRKS". Paste the Phase 2 study's own code here before launching.
-  prolific_completion_code: "",
+  // Phase 2 study was duplicated from Phase 1 on Prolific, so it uses the same code.
+  prolific_completion_code: "CB0RQRKS",
 
   // Contact shown in consent and debrief.
   contact_email: "yifangsl@stanford.edu",
