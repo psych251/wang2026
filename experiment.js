@@ -18,8 +18,8 @@ const EXPERIMENT = {
   // Phase 2 (rescue). Must match experiment_id_phase2 in writeup/replication-report.qmd.
   // Use e.g. "wang2026-phase2-pilot" for a pilot so pilot and main data never mix.
   // Phase 1 data were collected under "wang2026-exp1-main".
-  // Review and piloting run under the pilot id; switch to "wang2026-phase2" for launch.
-  id: "wang2026-phase2-pilot",
+  // Phase 2 data collection.
+  id: "wang2026-phase2",
 
   // Phase 2 bonus (USD) per valuable final-decision pick; 48 picks, so at most $0.48.
   bonus_per_valuable_pick: 0.01,
